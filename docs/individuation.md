@@ -2,61 +2,41 @@
 
 **English** · [Русский](individuation.ru.md)
 
-Self is not two success/fail logs. Individuation is the ongoing integration of **Light** (proven spectrum) and **Shadow** (rejected, unused, limits, blinds) into a pre-act appraisal that chooses a path.
-
-> Light is only what evidence supports.  
-> Shadow is typed, capped, and pruned.  
-> Appraisal is deterministic — never an LLM psychologist.  
-> Capability / skills remain the statistical canon; Samost is a projection.
+Before acting, `appraiseSelf` compares the task with prior experience, Light and Shadow. It returns a verdict about the available experience and a recommended path. `DriveSolve` decides how to use that recommendation. The appraisal itself does not change the session state or schedule work.
 
 ## Definitions
 
-| Pole | Meaning | Not |
-|---|---|---|
-| **Light** | Conscious spectrum the body is ready to apply (`skill` / `method` / `tooling` / `domain`) | Victory diary, self-praise |
-| **Shadow** | Archive of `fail` / `rejected` / `unused` / `limit` / `blind` | Raw chat errors only |
-| **Appraisal** | `competent \| partial \| blind \| constrained` → `act \| study \| self_run \| fork \| park` | Soft planner guess |
-
-## Gates (anti-patterns)
-
-| Risk | Gate |
-|---|---|
-| Shadow bloat | Caps (12/kind, 40 total); `rejected` only on real path change; plastic prune |
-| Light vanity | Requires `refs` + exam/helped/transfer; study_write ≠ Light |
-| LLM appraisal | Pure function + verdict table; tests without a model |
-| Double book with capability | Capability = canon; Light/Shadow = projection with refs |
-| Short-chat noise | Greetings skip appraisal/study (same as task study) |
+- **Light** records skills, methods, tools and domains (`skill`, `method`, `tooling`, `domain`). Each entry needs references (`refs`). Saving a study note does not by itself add an entry.
+- **Shadow** records failures, rejected or unused approaches, limits and gaps (`fail`, `rejected`, `unused`, `limit`, `blind`). `rejected` requires a change of approach. Shadow allows up to 12 active entries per kind. Light and Shadow together allow 40 active entries.
+- **Samost** reflects this record. Skill records and the capability map remain the sources of performance data.
 
 ## Turn flow
 
-```
-recall bags + capability
-        │
-        ▼
-appraiseSelf ──► log self_appraisal:
-        │
-        ├─ blind      → force study (new_task_class) → study_write
-        ├─ constrained→ park / narrow
-        ├─ conflict   → fork (optional)
-        └─ competent/partial → act with Light/Shadow prompt slice
-        │
-        ▼
-outcome → emit Light/Shadow upserts → project Samost
-```
+On a full top-level turn with `recallExperience` enabled, `DriveSolve` records the deterministic appraisal as `self_appraisal`. Recognized greetings can skip this step or take the `competent` / `act` shortcut.
+
+- `blind` indicates insufficient relevant experience. For example, the task is `fresh`, recall found nothing and there is no strong Light entry. `SolvePolicy.onBlind` recommends `study` by default, or `act` or `self_run`. A `self_run` recommendation neither starts an exercise nor adds an agenda item.
+- `constrained` means limits dominate without strong Light. `onConstrained` selects `park` or `act`. `park` prompts the model to narrow the request or wait for permission. It does not pause the session automatically.
+- `competent` and `partial` normally recommend `act`. With `conflictMethods` and at least two strong Light entries, `appraiseSelf` can recommend `fork` for `partial`, depending on `onConflict`. The current `DriveSolve` call does not supply that flag. A `fork` instruction in the prompt would not create a branch.
+
+## When study runs
+
+`DriveSolve` forces research before acting on a `study` recommendation only if `SolvePolicy.researchOn` includes `new_task_class`. It sets `short=false` and `needResearch=true`. Independently, `shouldForceTaskStudy` can set the same flags for `fresh` tasks with no recall hit under the same policy, even before appraisal. The greeting exception also applies to this check.
+
+After forced research, `study_write` records a note and up to five provisional rules only if `learnBody` is enabled. A brief shorter than 40 characters after normalization is skipped. Idle `study` uses a separate schedule and chooses a topic from failure hints or Shadow.
 
 ## Code
 
-- Types / store / appraisal: `src/application/psyche/individuation.ts`
-- Wired in `DriveSolve` (pre-act + emitters), idle prune in `Kernel` plastic_sleep
-- Policy: `SolvePolicy.onBlind` / `onConstrained` / `onConflict` / `approvalMode` / `riskReviewStrict`
-- Operator exec amend → Light `tooling` with `policy:` refs ([Harness](harness.md))
+- Types, store, appraisal: `src/application/psyche/individuation.ts`
+- Turn handling and study: `DriveSolve`, `src/application/experience/taskStudy.ts`
+- `Kernel` prunes the ledger during `plastic_sleep`
+- Policy: `SolvePolicy.onBlind`, `onConstrained`, `onConflict`, `approvalMode`, `riskReviewStrict`
+- Operator changes to command permissions can enter Light as `tooling` with `policy:` references. [Harness](harness.md)
 
 ## Relation
 
-1. [Experience](experience.md) — rare write, recall, transfer  
-2. [Autonomy](autonomy.md) — blind → agenda / self_run  
-3. [Plasticity](plasticity.md) — prune / duel  
-4. Task study — special case of `verdict=blind`  
-5. [Harness](harness.md) — approval amendments + world-state risks
+1. [Experience](experience.md): recording, recalling and transferring skills
+2. [Autonomy](autonomy.md): only repeated failures with `pe:1` or backlog entries with `count >= 2` can supply agenda items
+3. [Plasticity](plasticity.md): pruning and comparing skills
+4. [Harness](harness.md): permission changes and risks to external state
 
-Back to [docs index](README.md).
+Index: [Docs](README.md).

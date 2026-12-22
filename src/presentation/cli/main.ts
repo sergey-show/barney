@@ -24,6 +24,7 @@ import { KernelAgentSessionApplication } from "../../composition/KernelAgentSess
 import type { RunSnapshot } from "../../domain/run/Run.ts";
 import { runAcp } from "../acp/server.ts";
 import { startWeb } from "../http/server.ts";
+import { InteractiveInput } from "./interactive.ts";
 import { createLivePrinter, printBanner, printError, printMeta, printPrompt, printSection, printStatus, printTranscript, printWork } from "./render.ts";
 import { openTui } from "./tui.ts";
 
@@ -206,8 +207,10 @@ const CLI_HELP = [
   "  /sandbox-allow <host> add a session egress allowlist host/IP",
   "  /thaw-plan           unlock a frozen plan_set checklist",
   "  /children            list delegated child runs",
-  "  /approve <sig>       allow a pending tool signature (amend exec policy)",
-  "  /deny <sig>          deny a pending tool signature",
+  "  /approve <sig>       allow a tool signature in this session",
+  "  /deny <sig>          deny a tool signature in this session",
+  "  /answer allow|deny   answer a pending approval",
+  "  /steer <text>        guide the active step or answer a pending approval",
   "  /debug               show internal transcript in plain mode",
   "  /stop                stop an active step (Ctrl+C also stops it)",
   "  /quit                exit",
@@ -217,7 +220,7 @@ const TUI_HELP = [
   "TASKS      /new  /sessions [query]  /open <id>  /continue  /retry  /compact  /rewind  /close",
   "KNOWLEDGE  /memory [query]  /note <key>  /agents  /agent <name>",
   "CONTROL    /work  /status  /self  /allow <path>  /approve <sig>  /deny <sig>  /debug  /quit",
-  "STOP       Press Ctrl+C while Barney is working.",
+  "LIVE       /answer allow|deny  /steer <text>  /stop  (or Ctrl+C)",
 ].join("\n");
 
 function sessionTime(run: RunSnapshot): number {
@@ -246,7 +249,7 @@ const cli = defineCommand({
       agent: headline,
       model,
       onInterrupt: () => {
-        if (runId) sessions.cancel(runId);
+        if (runId) input.stop(runId);
       },
     });
     if (!tui) printBanner(headline, model);
@@ -270,11 +273,10 @@ const cli = defineCommand({
           : "No model is configured. Run /quit, then configure one with `barney providers add … --use`.",
       );
     }
+    const input = new InteractiveInput(console, sessions, kernel, note, again);
     again();
     try {
-    for await (const raw of console) {
-      const line = String(raw).trim();
-      if (line === "/quit") break;
+    for await (const line of input.commands(() => runId)) {
       if (!line) { again(); continue; }
       if (line === "/help" || line === "/?") {
         note("meta", tui ? TUI_HELP : CLI_HELP);
@@ -422,11 +424,6 @@ const cli = defineCommand({
         } catch (err) {
           note("session", err instanceof Error ? err.message : String(err));
         }
-        again();
-        continue;
-      }
-      if (line === "/stop") {
-        note("meta", runId && sessions.cancel(runId).ok ? "Stopping the active step…" : "No step is running.");
         again();
         continue;
       }
@@ -611,62 +608,8 @@ const cli = defineCommand({
         again();
         continue;
       }
-      if (line.startsWith("/approve")) {
-        if (!runId) { note("session", "none"); again(); continue; }
-        const signature = line.slice(8).trim();
-        if (!signature) {
-          note("approval", "usage: /approve <signature>");
-          again();
-          continue;
-        }
-        try {
-          const result = await kernel.approveTool(runId, signature, { amend: true });
-          note("approval", `allowed ${result.signature}${result.amended ? " (+amendment)" : ""}`);
-        } catch (err) {
-          note("error", String(err));
-        }
-        again();
-        continue;
-      }
-      if (line.startsWith("/deny")) {
-        if (!runId) { note("session", "none"); again(); continue; }
-        const signature = line.slice(5).trim();
-        if (!signature) {
-          note("approval", "usage: /deny <signature>");
-          again();
-          continue;
-        }
-        kernel.denyTool(runId, signature);
-        note("approval", `denied ${signature}`);
-        again();
-        continue;
-      }
-      if (line === "/continue" || line === "/retry") {
-        if (!runId) { note("session", "none"); again(); continue; }
-        const live = tui ? tui.livePrinter(() => runId) : createLivePrinter(() => runId);
-        const off = sessions.subscribe((event) => live.onEvent(event.type, event.payload));
-        try {
-          current = await sessions.resume(runId, line === "/retry" ? "retry" : "continue");
-        } catch (err) {
-          note("error", String(err));
-          again();
-          continue;
-        } finally {
-          off();
-          live.finish();
-        }
-        if (!current) { again(); continue; }
-        if (tui) {
-          tui.setChat(current.transcript);
-          tui.setStatus(current.status);
-        } else {
-          printTranscript(current.transcript.slice(seen), { debug });
-          printStatus(current.status, current.attempts);
-        }
-        seen = current.transcript.length;
-        again();
-        continue;
-      }
+      const resume = line === "/continue" || line === "/retry";
+      if (resume && !runId) { note("session", "none"); again(); continue; }
       try {
         if (!runId) {
           const created = await sessions.create({ goal: line, agentId: agent.id.value, cwd: process.cwd() });
@@ -680,21 +623,15 @@ const cli = defineCommand({
             console.log();
           }
         }
-        if (tui) tui.log("user", line);
+        if (!resume) tui?.log("user", line);
         const live = tui ? tui.livePrinter(() => runId) : createLivePrinter(() => runId);
-        const off = sessions.subscribe((event) => live.onEvent(event.type, event.payload));
-        try {
-          current = await sessions.prompt(runId, line);
-        } finally {
-          off();
-          live.finish();
-        }
+        current = await input.step(runId, line, live);
         if (tui) {
           tui.setChat(current.transcript);
-          tui.setStatus(`${current.status}${current.attempts ? ` · ${current.attempts}` : ""}`);
+          tui.setStatus(`${current.status}${!resume && current.attempts ? ` · ${current.attempts}` : ""}`);
         } else {
           const fresh = current.transcript.slice(seen);
-          const skip = fresh[0]?.kind === "user" && fresh[0].text === line ? 1 : 0;
+          const skip = !resume && fresh[0]?.kind === "user" && fresh[0].text === line ? 1 : 0;
           printTranscript(fresh.slice(skip), { debug });
           printStatus(current.status, current.attempts);
         }

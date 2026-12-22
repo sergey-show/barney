@@ -30,7 +30,7 @@ const GOAL = "Write check.py and run the script until exit 0.";
  */
 test("a later run of the same class skips the family that already failed", async () => {
   const home = mkdtempSync(join(tmpdir(), "barney-learn-"));
-  const { start, drive, memory, skills, llm, agents } = harness(home);
+  const { start, drive, memory, llm, agents } = harness(home);
   const agent = await new EnsureDefaultAgent(agents).execute();
 
   const first = await start.execute({ goal: GOAL, agentId: agent.id.value, worktreePath: worktree(home, "first") });
@@ -39,7 +39,13 @@ test("a later run of the same class skips the family that already failed", async
 
   expect(afterFail.transcript.some((item) => item.kind === "console" && /openssl/.test(item.text) && /exit [1-9]/.test(item.text))).toBe(true);
   expect(afterFail.transcript.some((item) => item.kind === "console" && /python3/.test(item.text) && /\nexit 0/.test(item.text))).toBe(true);
+  const reviews = afterFail.transcript.filter((item) => item.kind === "review");
+  expect(reviews[0]?.text).toStartWith("fail:");
+  expect(reviews.at(-1)?.text).toStartWith("pass:");
+  expect(afterFail.transcript.find((item) => item.text.startsWith("experience_write:"))?.text).toContain("skill_candidate");
   expect(lesson?.body).toMatch(/shell:openssl.*shell:python3/);
+  expect(lesson?.key).toStartWith("rule/mode/unrun-program/");
+  expect(lesson?.tags).toContain("admit:skill_exam_path");
 
   llm.coderPrompts.length = 0;
   const second = await start.execute({ goal: GOAL, agentId: agent.id.value, worktreePath: worktree(home, "second") });
@@ -50,6 +56,8 @@ test("a later run of the same class skips the family that already failed", async
   expect(prompt).toContain("shell:openssl");
   expect(afterLearn.transcript.some((item) => item.kind === "console" && /openssl/.test(item.text))).toBe(false);
   expect(afterLearn.transcript.some((item) => item.kind === "console" && /python3/.test(item.text) && /\nexit 0/.test(item.text))).toBe(true);
+  expect(afterLearn.transcript.find((item) => item.kind === "review")?.text).toStartWith("pass:");
+  expect(afterLearn.transcript.find((item) => item.text.startsWith("experience_write:"))?.text).toContain("episode_only");
 }, 20_000);
 
 function harness(home: string) {
@@ -87,7 +95,7 @@ function harness(home: string) {
     providers,
     verifyPort,
   );
-  return { start, drive, memory, skills, llm, agents };
+  return { start, drive, memory, llm, agents };
 }
 
 function worktree(home: string, id: string): string {
@@ -110,15 +118,14 @@ class ScriptedLearner implements LlmPort {
       });
     }
     if (role === "reviewer") {
-      const ran = messages.some((item) =>
-        item.role === "tool"
-        && item.name === "shell"
-        && /python3 check\.py/.test(item.content)
-        && /^exit 0\b/m.test(item.content),
-      );
+      // Match the command and its own exit code, never a claim in the agent reply.
+      const packet = messages.find((item) => item.role === "user")?.content ?? "";
+      const evidence = packet.split(/^Tool \/ console evidence .*:\n/m)[1] ?? "";
+      const ran = /^shell \{"command":"python3 check\.py"\}\nexit 0\b/m.test(evidence);
       if (!ran) {
         return json({
           verdict: "fail",
+          failureKind: "unrun-program",
           achieved: false,
           requested: GOAL,
           missing: "no successful run of check.py",
@@ -142,7 +149,7 @@ class ScriptedLearner implements LlmPort {
 
     const system = messages.filter((item) => item.role === "system").map((item) => item.content).join("\n");
     this.coderPrompts.push(system);
-    const learned = /shell:openssl/.test(system);
+    const learned = /Rules from past runs[^\n]*\n- .*shell:openssl.*shell:python3/.test(system);
     const persist = messages.some((item) => item.role === "user" && /Do not give up/.test(item.content));
     const calledOpenssl = messages.some((item) =>
       item.role === "assistant" && item.toolCalls?.some((call) => String(call.arguments?.command ?? "").includes("openssl")),

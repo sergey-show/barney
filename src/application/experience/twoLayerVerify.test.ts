@@ -15,6 +15,7 @@ test("semantic pass cannot override deterministic fail", () => {
       verdict: "pass",
       summary: "done",
       achieved: true,
+      needsResearch: false,
     },
     latest: "Create out/data.json",
     evidence: "planned the file",
@@ -27,7 +28,7 @@ test("semantic pass cannot override deterministic fail", () => {
 
 test("both layers pass when evidence shows write", () => {
   const result = applyTwoLayerVerify({
-    semantic: { verdict: "pass", summary: "wrote file", achieved: true },
+    semantic: { verdict: "pass", summary: "wrote file", achieved: true, needsResearch: false },
     latest: "Write note.txt",
     evidence: "fs_write note.txt\nwrote note.txt\nexit 0",
   });

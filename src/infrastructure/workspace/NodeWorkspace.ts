@@ -1,6 +1,7 @@
 import {
   appendFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -31,11 +32,15 @@ const MAX_WALK = 400;
 /** Optional gate for absolute paths outside the worktree (session grants / eval auto-approve). */
 export type OutsideAccess = {
   isAllowed: (absPath: string) => boolean;
+  /** Ignore host-wide grants and refuse symlinks in a remote job's file tools. */
+  worktreeOnly?: boolean;
   /** Operator file browser may read secret files (still masked). Agent tools default deny. */
   allowSecretFiles?: boolean;
   secretAllowed?: (relPath: string) => boolean;
   /** Live session sandbox. Default off (passthrough) until the operator enables it. */
   sandbox?: () => { enabled: boolean; egress: string[] };
+  /** Run-scoped observer. Never infer stdout or exit status from the formatted console text. */
+  onShellStart?: (command: string) => ((exitCode: number, stdout: string) => void) | undefined;
 };
 
 export class NodeWorkspace implements WorkspacePort {
@@ -238,7 +243,9 @@ export class NodeWorkspace implements WorkspacePort {
     if (secretHit && !this.secretReadable(secretHit)) {
       throw new Error(secretPathDeniedMessage(secretHit));
     }
-    const invocation = shellInvocation(this.unmask(trimmed));
+    const commandLine = this.unmask(trimmed);
+    const invocation = shellInvocation(commandLine);
+    const onExit = this.outside?.onShellStart?.(commandLine);
     const policy = sessionSandboxSpec(this.outside?.sandbox?.() ?? { enabled: false });
     const launched = wrapSandboxed({
       cwd: this.root,
@@ -269,6 +276,7 @@ export class NodeWorkspace implements WorkspacePort {
         proc.stderr instanceof ReadableStream ? new Response(proc.stderr).text() : Promise.resolve(""),
         proc.exited,
       ]);
+      if (!signal?.aborted) onExit?.(code, out);
       const raw = [out, err].filter(Boolean).join("\n") || "(no output)";
       // Soft clip here; DriveSolve offloads full body to .barney/tool-out when needed.
       const clipped = raw.length > MAX_SHELL_OUT
@@ -288,6 +296,19 @@ export class NodeWorkspace implements WorkspacePort {
       ? resolve(raw)
       : resolve(root, raw.replace(/^\/+/, ""));
     const relToRoot = relative(root, abs);
+    if (this.outside?.worktreeOnly) {
+      if (relToRoot === ".." || relToRoot.startsWith(`..${sep}`) || isAbsolute(relToRoot)) {
+        throw new Error("path escapes remote worktree");
+      }
+      let parent = root;
+      for (const part of relToRoot.split(sep)) {
+        parent = join(parent, part);
+        const entry = lstatSync(parent, { throwIfNoEntry: false });
+        if (!entry) break;
+        if (entry.isSymbolicLink()) throw new Error("symlinks unavailable in remote worktree");
+      }
+      return abs;
+    }
     if (relToRoot.startsWith("..") || isAbsolute(relToRoot)) {
       if (this.outside?.isAllowed(abs)) return abs;
       if (this.outside) throw new Error(escapeDeniedMessage(abs));
@@ -297,6 +318,7 @@ export class NodeWorkspace implements WorkspacePort {
   }
 
   private secretReadable(rel: string): boolean {
+    if (this.outside?.worktreeOnly) return !isSecretRelPath(rel.replaceAll("\\", "/"));
     if (this.outside?.allowSecretFiles || autoAllowSecrets()) return true;
     const norm = rel.replaceAll("\\", "/");
     if (!isSecretRelPath(norm)) return true;

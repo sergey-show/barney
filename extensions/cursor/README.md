@@ -1,24 +1,25 @@
-# Barney ACP (Cursor)
+# Barney ACP for Cursor
 
-One-click wiring for Cursor using the same `barney-agent` stdio ACP server.
+Install [Barney](../README.md) and an ACP client in Cursor. Make sure `barney-agent` is on the editor's `PATH`.
 
-## Install
+## Register Barney
 
-```bash
-chmod +x ./install.sh
-./install.sh
-```
-
-Or manually merge [`settings.snippet.json`](settings.snippet.json) into **Cursor Settings → Open User Settings (JSON)**.
-
-If you use an ACP client extension inside Cursor, select agent **`barney`**.
-
-## Verify
+From `extensions/cursor/`, check the launcher and print the configuration:
 
 ```bash
-barney-agent   # should wait on stdio (Ctrl+C to stop)
-# or from repo:
-bun run acp
+bash install.sh
 ```
 
-No hand-written JSON-RPC required — the extension/settings only point at the binary.
+The script does not change any settings. Open **Preferences: Open User Settings (JSON)** in the Command Palette. Merge the printed [JSON snippet](settings.snippet.json) with the existing settings, keeping any other agents in `acp.agents`.
+
+Select `barney` in the ACP client and send a message. If the agent is missing, check the settings and the client's support for `acp.agents`.
+
+## Check the launcher separately
+
+```bash
+barney-agent
+```
+
+The process waits for ACP messages on stdio. Stop it with <kbd>Ctrl</kbd>+<kbd>C</kbd>.
+
+To start the same server from source, run `bun run acp` at the repository root.

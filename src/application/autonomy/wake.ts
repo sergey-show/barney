@@ -20,6 +20,8 @@ export type WakeItem = {
   everyMs?: number;
   processId?: string;
   logMatch?: string;
+  /** Keep a log match while the session is busy, even if the log later rotates. */
+  matchedAt?: string;
   firedAt?: string;
 };
 
@@ -44,7 +46,10 @@ export function parseWakes(body: string): WakeItem[] {
 }
 
 export function formatWakes(items: WakeItem[]): string {
-  return JSON.stringify({ items }, null, 2);
+  // Expire history, never an older pending wake.
+  const history = items.filter((item) => item.status !== "armed");
+  const expired = new Set(history.slice(0, Math.max(0, items.length - 80)));
+  return JSON.stringify({ items: items.filter((item) => !expired.has(item)) }, null, 2);
 }
 
 export function newWakeId(): string {
@@ -89,6 +94,7 @@ export function dueWakes(
       return Boolean(status && status !== "running");
     }
     if (item.kind === "process_log" && item.processId && item.logMatch) {
+      if (item.matchedAt) return true;
       const logs = processLogs.get(item.processId) ?? "";
       return logsIncludes(logs, item.logMatch);
     }

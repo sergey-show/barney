@@ -1,32 +1,43 @@
-# Docs
+# Documentation index
 
 **English** · [Русский](README.ru.md)
 
-How Barney’s **body** grows around the kernel: tools, plugins, and MCP.
+To get started, [install Barney](../README.md#install) and [select a model](../README.md#first-run). For the architecture, start with [the kernel and the body](../README.md#kernel-and-body).
 
-The kernel in `src/` does not change for a task. New capability lives in `~/.barney`.
+## Using Barney
 
-| Guide | What it covers |
+| Document | Task |
 |---|---|
-| [Tools](tools.md) | Built-in tool protocol on every turn |
-| [Plugins](plugins.md) | Skills, UI, and recipes in `~/.barney/plugins` |
-| [MCP](mcp.md) | Local stdio servers the agent can save, start, and call |
-| [Experience](experience.md) | Memory law: rare writes, mandatory recall, hard transfer |
-| [Evals](evals.md) | How to run four-hand, Harbor, unit tests |
-| [Proof](proof/README.md) | Four-hand reports |
-| [Autonomy](autonomy.md) | Agenda law: gaps → idle self-run → drill |
-| [Wake](wake.md) | Deferred work: process watch, wall clock; no background reasoning |
-| [Plasticity](plasticity.md) | Cortical plasticity: reconsolidation, prune, sleep, duel |
-| [Individuation](individuation.md) | Light × Shadow appraisal: spectrum, blinds, deterministic path |
-| [Constrain](constrain.md) | Session OS sandbox (Shift+S) + optional Docker profile |
-| [Harness](harness.md) | Approval ladder, rewind, child runs, plan freeze, secret deny, sandbox egress |
-| [Mesh](mesh.md) | Barney Mesh (SMP): discover peers, elect executor, arena, Commons |
-| [SPI](spi.md) | Body providers on stable kernel ports (quarantine→exam) |
-| [Oracle](oracle.md) | Soft-domain PE/ZPD grounding without LLM-as-judge |
-| [Decisions](decisions/ADR-001-barney-mesh.md) | ADRs (Mesh transport / Commons boundary) |
+| [Operator guide](operator.md) | Manage a session in the portal and CLI |
+| [Sandbox](constrain.md) | Limit file and network access |
+| [IDE setup](../extensions/README.md) | Configure ACP in VS Code or Cursor |
+| [Evals](evals.md) | Test experience transfer or run Terminal-Bench tasks |
+| [Archived reports](proof/README.md) | Compare results with logs and JSON data |
 
-Prefer a **plugin or skill** for a new ability. Use **SPI** for port implementations. Use **MCP** only when the work needs an external stdio server.
+## Tools and extensions
 
-IDE ACP one-click: [`../extensions/`](../extensions/README.md).
+| Document | Task |
+|---|---|
+| [Tools](tools.md) | Choose a tool and check which files can be restored |
+| [Plugins](plugins.md) | Add a skill or a portal panel |
+| [MCP](mcp.md) | Connect an external process over stdio |
+| [SPI](spi.md) | Implement project checks through the `verify` or `diagnose` port |
 
-Back to the [root README](../README.md).
+## Session architecture and agent coordination
+
+| Document | Topics |
+|---|---|
+| [Session harness](harness.md) | Approvals, rewind, child runs, and plan freeze |
+| [Mesh](mesh.md) | Peer discovery, executor selection, and experience sharing |
+| [ADR-001](decisions/ADR-001-barney-mesh.md) | Mesh transport and publication rules for Commons |
+
+## Memory and autonomous work
+
+| Document | Topics |
+|---|---|
+| [Experience](experience.md) | Recording lessons, recalling them, and measuring transfer |
+| [Autonomy](autonomy.md) | Idle task selection and ZPD-3 checks |
+| [Wake](wake.md) | Conditions for resuming a session after a timer or process event |
+| [Plasticity](plasticity.md) | Skill weights and archiving |
+| [Individuation](individuation.md) | How Light and Shadow inform the next action |
+| [Oracle](oracle.md) | Checking text against explicit requirements without a second model |

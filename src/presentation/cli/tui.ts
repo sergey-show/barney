@@ -35,6 +35,7 @@ export function openTui(header: { agent: string; model?: string; onInterrupt?: (
   let status = "";
   let work = "";
   let working = false;
+  let awaitingApproval = false;
   let workOpen = false;
   let closed = false;
 
@@ -137,7 +138,7 @@ export function openTui(header: { agent: string; model?: string; onInterrupt?: (
       }
     }
     drawWork(L);
-    if (full && !working) drawPrompt(L);
+    if (full && (!working || awaitingApproval)) drawPrompt(L);
   }
 
   function drawWork(L = layout()) {
@@ -159,7 +160,7 @@ export function openTui(header: { agent: string; model?: string; onInterrupt?: (
   function drawPrompt(L = layout()) {
     show();
     move(L.promptRow - 1, 1);
-    const label = session ? " message " : " new task ";
+    const label = awaitingApproval ? " tool approval " : session ? " message " : " new task ";
     write(pad(ansi.line(`─${label}${"─".repeat(Math.max(0, L.cols - label.length - 1))}`), L.cols));
     move(L.promptRow, 1);
     write(pad(ansi.accent("› "), L.cols));
@@ -225,6 +226,8 @@ export function openTui(header: { agent: string; model?: string; onInterrupt?: (
       return {
         onEvent(type, payload) {
           if (payload.runId && payload.runId !== runId()) return;
+          if (type === "run.approval_needed") awaitingApproval = true;
+          if (type === "run.elicitation_answered") awaitingApproval = false;
           if (type === "run.thinking_delta" || type === "run.text_delta") {
             const raw = String(payload.delta ?? "");
             if (!raw) return;
@@ -254,6 +257,7 @@ export function openTui(header: { agent: string; model?: string; onInterrupt?: (
         },
         finish() {
           working = false;
+          awaitingApproval = false;
           drawWork();
         },
       };

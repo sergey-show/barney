@@ -2,38 +2,37 @@
 
 **English** · [Русский](experience.ru.md)
 
-Barney’s loop law is measurable. Experience counts only when it is **narrow, forced into recall, and proven on a new task**.
+Barney saves selected lessons from a task and looks for relevant experience before acting on the next one. The agent's persistent state, including its memory, rules and skills, is called its *body*.
 
-> A lesson is written rarely, recalled mandatorily, checked on a shifted task — otherwise dropped.
+Finding a lesson and using it are different from showing that it helped. To measure transfer, run a new version of the task with the same model and kernel, first with the trained body and then with an empty one. Compare the pass rates:
 
-Marker lift proves the **loop**.  
-`transfer_success_lift = pass(kernel-test) − pass(kernel-fresh)` proves **experience**.
+`transfer_success_lift = pass(kernel-test) − pass(kernel-fresh)`
 
-## Three layers (measure separately)
+## What Barney remembers
 
-| Layer | What it is | When it may help |
+| Record | What it captures | When it may help |
 |---|---|---|
-| **Episode fact** | “On this goal, X worked” | Same goal |
-| **Failure rule** | “On failure mode F, don’t A — do B” | Similar failure mode |
-| **Skill** | A reusable action path | Another task class (transfer) |
+| Episode | What worked or failed on a particular task | A similar task |
+| Failure rule | What to do differently if a specific error recurs | The same kind of error |
+| Skill | A sequence of steps that can be reused | A new task, possibly in another class |
 
-Not every PASS writes a skill. Not every FAIL writes a rule. Pins prefer **prediction error** (expectation ≠ fact).
+In the default mode, `decideExperienceWrite` selects what to save beyond the episode. A prediction error means the result differed from what the agent expected.
 
-| Outcome | What gets written |
+| Outcome | Proposed record |
 |---|---|
-| Success after changing path + prediction error | skill candidate (quarantine; may carry `procedure`) |
-| Fail + prediction error + repeated/structural mode + concrete directive | failure rule (regression → `when <trigger>: …`; gap → broader) |
-| Success + house-convention pin | pinned lesson |
-| Otherwise | episode only (nothing pinned into body rules/skills) |
+| The agent recovers from a specific failure after a prediction error | A skill candidate in `quarantine`, optionally with a `procedure` |
+| A structural check fails, or the same failure meets the repetition threshold after a prediction error | A failure rule, if there is a concrete instruction |
+| The agent succeeds using a project convention | A lesson that records the convention |
+| Otherwise | The episode alone |
 
-### External admission (before durable pin)
+### Which records become permanent?
 
-`decideExperienceWrite` chooses the *kind*. `admitBodyWrite` decides whether the pin may enter the body.
+`admitBodyWrite` checks the proposed record. The selection and admission criteria depend on `BARNEY_BODY_WRITE_MODE`.
 
-| Mode (`BARNEY_BODY_WRITE_MODE`) | Rule |
+| Mode | Criteria |
 |---|---|
-| `gated` (default) | Reject self-report alone. Need structural fail, prediction error, house convention, verified artifact, or skill exam path. |
-| `selfreport` | Ablation control: pin on the author’s claim (matched-budget contrast). |
+| `gated` (default) | Rules need a failed structural check or a prediction error. Lessons need a verified result or a convention used successfully. Skill candidates remain provisional. |
+| `selfreport` | For comparison, `decideSelfReportWrite` accepts the model's account without the usual evidence and repetition requirements. New skills still enter quarantine. |
 
 Transcript lines:
 
@@ -44,29 +43,27 @@ soft_hurt: 0/1 · net=… gain=… hurt=… · <reason>
 edit_signal: regression|gap · priority=… · tag=iff-regression|gap · <reason>
 ```
 
-**Soft-HURT:** even with evidence, a pin ships only when gain beats hurt (false skills, recall used but failed, etc.). Refusals go into `admission/rejection-ledger` and Shadow `rejected` so the same claim is not resubmitted for a day.
+In `gated` mode, Soft-HURT also requires the estimated benefit to outweigh the estimated harm by more than `0.05` (`gain − hurt > 0.05`). `selfreport` skips this comparison. The kernel records rejections in `admission/rejection-ledger` and in Shadow as `rejected`. It blocks identical submissions for 24 hours.
 
-**Edit signal:** regressions (recalled path misfired) outrank gaps (never solved). Regression rules are scoped with `when <trigger>: …` instead of a global rewrite.
+`edit_signal` gives regressions higher priority than gaps. A failure counts as a regression if the agent appears to have used recalled information, a skill failed, or the previous success rate for the class was at least 50%. Otherwise it counts as a gap. A regression rule states when it applies: `when <trigger>: …`.
 
-Skills still graduate later via recall+use exam → SkillsLock. Admission only gates the *mint / rule pin*, not the final lock.
+Code: `DriveSolve`, `bodyAdmission.ts`, `softHurtGate.ts`, `editSignal.ts`.
 
-Code: `bodyAdmission.ts`, `softHurtGate.ts`, wired in `DriveSolve`.
+### How skills enter SkillsLock
 
-Skill loop (target):
+1. The kernel keeps new candidates in `quarantine`, outside SkillsLock.
+2. On a later turn, `recall_hit: 1`, `recall_used: 1` and a successful outcome strengthen the recalled skills. **This does not require `recall_helped: 1`.** The usage signal applies to the whole turn, not to each skill separately. Failure after use weakens the skills, as does nonuse, to a lesser extent.
+3. Two wins qualify a skill as `verified`, and three qualify it as `frozen`. One successful transfer satisfies both thresholds.
+4. Before adding an eligible skill to SkillsLock, the kernel checks the procedure, replaces recognized paths, URLs and IDs with `<binding>`, and checks the resulting steps without executing them. A valid procedure gets the `hybrid` form. A missing or unsuitable procedure falls back to `text`. The `source` form stays in memory only.
+5. `healSkillLocks` restores missing SkillsLock entries for eligible skills.
 
-1. recovery → mint **quarantine** (not in SkillsLock)
-2. recall + use on a later task → reconsolidation / graduation
-3. **verified | frozen** → **replay-before-admit** (structure → lift bindings → dry replay)
-4. pin into SkillsLock as capsule form `hybrid` / `text` (source-only stays out of lock)
-5. `healSkillLocks` repairs verified bodies that missed the lock
+The transcript shows the selected form in `skill_capsule: name · form=…`.
 
-Hardcoded paths/URLs/ids in procedures are lifted to `<binding>` so capsules transfer. Transcript: `skill_capsule: name · form=…`.
+Code: `experienceLayers.ts`, `predictionError.ts`, `plasticity.ts`, `bodyStability.ts`, `skillReplayAdmit.ts`, `RunLearningService.applyRecalledSkillOutcomes`.
 
-Code: `experienceLayers.ts`, `predictionError.ts`, `skillReplayAdmit.ts`, `RunLearningService.applyRecalledSkillOutcomes`.
+## Checklist before the first action
 
-## Turn-0 checklist
-
-Before the first act, compile atomic checks from the goal (artifacts, constraints, verify). Inject them into the act prompt. After the turn, grade against evidence; open artifact/verify items reopen a false «pass».
+The kernel breaks the goal into individual checks and includes them in the first action prompt. After the turn, it checks the results against the list. An unmet `artifact` or `verify` requirement overrides a passing review and reopens the task.
 
 ```text
 turn_checklist_ready: N items
@@ -76,9 +73,9 @@ turn_checklist_reopen: artifact-1,…
 
 Code: `turnChecklist.ts`.
 
-## Body fast-path
+## Reusing a procedure
 
-If a verified/frozen skill has a procedure overlapping the goal, inject it as a preferred path before inventing a new plan. On misfire, log fallthrough and continue with the full loop (safety gates still apply).
+When a `verified` or `frozen` skill matches the goal, the kernel suggests trying its procedure before making a new plan. If the shortcut fails, the kernel logs `body_fast_path_fallthrough` and returns to the full workflow. The same safety checks apply in both cases.
 
 ```text
 body_fast_path: try=<skill> status=frozen score=… steps=N
@@ -87,9 +84,9 @@ body_fast_path_fallthrough: 0|1 · …
 
 Code: `bodyFastPath.ts`.
 
-### Procedure streak + step-local deopt
+### Retrying a single step
 
-Consecutive mechanical steps (fs / shell:grep / …) are planned as one `procedure_exec` streak so the model does not re-plan between them. On fallthrough, blame one step (`step_deopt`), annotate it `[deopt]`, and resume after it — do not discard the whole skill.
+`procedure_exec` groups consecutive routine steps until a step requires judgment. If the procedure fails, `step_deopt` identifies a likely point of failure. The kernel marks that step `[deopt]` and asks the model to retry it before continuing, without repeating earlier steps.
 
 ```text
 procedure_exec: skill=… · streak=N · families=…
@@ -98,9 +95,9 @@ step_deopt: skill=… · fail_step=k/N · retry=…
 
 Code: `procedureExecutor.ts`, `stepLocalDeopt.ts`.
 
-### Mastered pin + dual-candidate
+### Protecting established skills and rules
 
-Frozen skills and high-confidence / tagged mastered rules are not clobbered by broader drafts. Narrow/annotate is allowed; demote and unrelated rewrite are refused. When an incumbent exists, two candidates are contrasted against evidence; the weaker challenger does not win by recency.
+`mastered_pin` protects `frozen` skills and rules with confidence of at least `0.75` or a `mastered`, `frozen` or `house` tag. It can reject unrelated rewrites while allowing narrower conditions and annotations. `dual_candidate` compares the existing and proposed versions against the same evidence.
 
 ```text
 mastered_pin: rule|skill · replace|narrow|reject|create · …
@@ -109,59 +106,61 @@ dual_candidate: win=… lose=… · a=… b=…
 
 Code: `masteredPin.ts`, `dualCandidate.ts`.
 
-## Two-layer verify
+## Checking the result
 
-Deterministic structural checks (artifacts, secret masks, conflicts, URL opens) run as layer 1. Semantic reviewer text is layer 2. A semantic «pass» cannot override a failed deterministic layer.
+After `judgeReview`, the kernel combines the model's assessment with deterministic checks for missing files, leftover secret masks, conflict markers and requested URLs that were never opened. If any of these checks fail, the task fails even if the model approved the result.
 
 ```text
 verify_layer: det=0|1 sem=0|1 · …
 ```
 
-Code: `twoLayerVerify.ts` (wired after `judgeReview`).
+Code: `twoLayerVerify.ts`.
 
-## Mandatory recall before act
+## What the kernel retrieves before acting
 
-Before the act, inject bags ranked by **weight × similarity**:
+With recall enabled, the kernel searches memory before acting. It ranks matches by weight, similarity to the query and salience. The prompt can include:
 
-1. **Shadow** — similar past fails  
-2. **Rules** — directives for that failure mode  
-3. **Skills** — quarantine / verified / frozen body hints (including procedures)  
+1. Shadow warnings and previous failures on similar tasks.
+2. Rules for handling those errors.
+3. Skills in `quarantine`, `verified` or `frozen` status, including their procedures.
+4. Examples of successful tasks from earlier episodes.
 
-Then log:
+The kernel logs `experience_recall_ready` even when it finds nothing. The episode records three signals:
 
 ```text
-recall_hit: 0/1      # a lesson was found
-recall_used: 0/1     # plan/act/tools actually echoed the lesson
-recall_helped: 0/1/? # causal help only (four-hand); never inferred from pass alone
+recall_hit: 0/1
+recall_used: 0/1
+recall_helped: 0/1/?
 ```
 
-Also always log `experience_recall_ready` (including empty bags). The same hit/used/?helped markers are persisted on the episode. Short chat with skill/rule bags escalates to the full path so the exam cannot be skipped. Idle writes `experience_pulse` (hit/used/pe rates + transfer ledger) into memory and the psyche snapshot.
+`recall_hit` means the search returned at least one item. `recall_used` is a heuristic: the plan, action text or tool output contains a recognizable term from a retrieved rule, skill or warning. A match does not establish that the model followed a particular instruction.
 
-**Task study (unknown task):** if `classifyReuse` is `fresh` and recall bags are empty, and `SolvePolicy.researchOn` includes `new_task_class`, DriveSolve forces `need_research` before the first act (`force_research: … study task before act`). The act prompt forbids inventing APIs/URLs from training — evidence first. Greetings are exempt.
+Without a comparison run, `recall_helped` is `0` for a hit with no sign of use and `?` otherwise, even on success. The four-run evaluation below computes a separate value for the report.
 
-After forced study, the brief is written into the body: `study/<class>/…` (full note) plus provisional `rule/<class>/study/…` directives (`study_write: note=1 directives=N`). Next turns recall them via rule bags instead of re-guessing.
+If a short chat retrieves rules or skills, the kernel switches to the full workflow. During idle time it writes `experience_pulse` to memory and the psyche snapshot.
 
-See also [Individuation](individuation.md): study is the `blind` appraisal path; Light gains only after helped/exam.
+### When there is no prior experience
 
-Code: `src/application/experience/experienceRecall.ts`, `experiencePulse.ts`, `weightedRecall.ts` (wired in `DriveSolve` / `Kernel.tick`).
+If `classifyReuse` returns `fresh`, recall finds nothing and `SolvePolicy.researchOn` includes `new_task_class`, `DriveSolve` sets `need_research` before the first action. Greetings are exempt. The prompt directs the model to check sources instead of inventing APIs or URLs.
 
-## Four-hand hard transfer
+If the research yields enough information, the kernel saves a note under `study/<class>/…` and any provisional rules under `rule/<class>/study/…` (`study_write: note=1 directives=N`). Later turns can retrieve those rules. Research is the default response to a `blind` assessment, not evidence of competence on its own. See [Individuation](individuation.md).
 
-If the suite is too easy and both arms score 100%, that does **not** measure experience — there is nothing to separate.
+Code: `src/application/experience/experienceRecall.ts`, `experiencePulse.ts`, `weightedRecall.ts`, `taskStudy.ts`.
 
-Protocol:
+## Measuring transfer with four runs
 
-1. sterile home directory  
-2. **kernel-train** — write lessons  
-3. **kernel-test** — same model, same trained body  
-4. **no-kernel** — same model, no body  
-5. **kernel-fresh** — full kernel, empty body  
+For each case in `HARD_TRANSFER_CASES`, the evaluator uses the same model for all four runs. The training task specifies a project convention. The test changes the input and asks for the convention without repeating its details.
 
-Claim for experience: on a shifted test, **the trained body beats the fresh one**.  
-Causal “recall helped” on kernel-test: **pass ∧ fresh fail ∧ recall was used**.
+1. `kernel-train` starts in a new agent home and runs the training task with learning enabled.
+2. `kernel-test` runs the test in a new working directory with the trained body from that home.
+3. `no-kernel` runs the test with tools available but experience recall and learning disabled.
+4. `kernel-fresh` runs the test with the full kernel and an empty body in a separate home. Recall and learning are enabled.
 
-Seed cases: `HARD_TRANSFER_CASES` in `src/application/evaluation/fourHandCurriculum.ts`  
-(`house-redact`, `house-merge` — house conventions taught only in train).
+`transfer_success_lift` compares `kernel-test` with `kernel-fresh`. If both pass every case, the suite cannot show an advantage from training. `kernelLift = pass(kernel-fresh) − pass(no-kernel)` measures a different comparison.
+
+For `kernel-test`, the evaluator sets `recall_helped: 1` exactly when `kernel-test` passes, `kernel-fresh` fails and `recall_used: 1` was recorded on `kernel-test`. Otherwise it sets `0`. This is a scoring rule. The comparison changes the entire body, so it cannot establish that recall, a specific rule or a skill caused the result.
+
+Code: `src/application/evaluation/fourHandCurriculum.ts`, `fourHandRunner.ts`, `kernelAblation.ts`.
 
 ```bash
 BARNEY_ABLATION_HOST=http://127.0.0.1:11434/v1 \
@@ -169,69 +168,68 @@ BARNEY_ABLATION_MODEL=qwen3.8:latest \
 barney eval experience --out ./tmp/fourhand-proof
 ```
 
-### Measured run (2026-09-15, `qwen3.8:latest`)
+In new reports, `kernel-train.ok` is `true` only if `verifyTrain` passes every training goal. With no verifier or no goals, `ok` is `false` and `detail` says `unverified`. A failed check does not stop the test runs. `verifyTest` scores them separately.
 
-| Case | kernel-test | no-kernel | kernel-fresh | lift | recall_helped | kernelLift |
-|---|---|---|---|---|---|---|
-| `house-redact` | PASS | FAIL | FAIL | 1 | 1 | 0 |
-| `house-merge` | PASS | FAIL | FAIL | 1 | 1 | 0 |
+`fourhand-report.json` records the source checkout’s Git HEAD at startup in `codeRevision` (`null` if unavailable). Each case records whether the evaluator added a prepared skill in `skillSeeded`. **For older reports**, check `train[i]` in the log: `kernel-train.ok` did not reflect verification, and a missing `skillSeeded` means the seed status is unknown.
 
-Verdict `experience_helps` · mean lift **1.00**.  
-`kernelLift = 0`. Spaced: immediate only.
-After train, `house-redact` seeds a frozen SkillsLock skill (`house-redact-tokens`)
-so kernel-test can measure `skill_reuse` when house tokens are applied
-(`skillReuseRate` can be `> 0`; `falseSkillRate` stays documented).
+### Recorded results for 2026-09-15 with `qwen3.8:latest`
 
-Report: [`docs/proof/2026-09-15-fourhand-qwen38`](./proof/2026-09-15-fourhand-qwen38/).
+| Case | `verifyTrain` (log) | kernel-test | no-kernel | kernel-fresh | lift | recall_helped | kernelLift |
+|---|---|---|---|---|---|---|---|
+| `house-redact` | PASS | PASS | FAIL | FAIL | 1 | 1 | 0 |
+| `house-merge` | PASS | PASS | FAIL | FAIL | 1 | 1 | 0 |
 
-Spaced schedule (immediate / +1d / +7d): `spacedTransfer.ts`.  
-Immediate is in the four-hand report; train homes are saved as `spaced-anchors.json`.
+The archived [run.log](./proof/2026-09-15-fourhand-qwen38/run.log) shows `train[0] PASS` for both cases. The [fourhand-report.json](./proof/2026-09-15-fourhand-qwen38/fourhand-report.json) records `experience_helps`, mean `transfer_success_lift: 1.00`, `kernelLift: 0` for both cases and `skillReuseRate: 0`. Neither case shows recorded skill reuse. Only the immediate test ran, so retention was `inconclusive`.
+
+### How the current `house-redact` case differs
+
+Only after training passes verification does the evaluator add the prepared `frozen` skill `house-redact-tokens` to SkillsLock before `kernel-test`. The training prompt specifies replacements for AWS and GitHub only. The prepared procedure also supplies the Slack replacement and instructions for `audit.txt`. `skillSeeded: true` means the skill was available, not that the agent used it or learned it independently. `house-merge` has no prepared skill.
+
+### Retesting after one and seven days
+
+The initial report includes the immediate result. `spaced-anchors.json` stores absolute `trainHome` paths to temporary directories, **not copies of the trained bodies**. Keep those directories at the recorded paths until both retests finish. Each retest compares `kernel-test` using the saved home with a new `kernel-fresh` run.
 
 ```bash
-# Later re-probe the same trained bodies (+24h or +168h)
 barney eval spaced-retest --anchors ./tmp/fourhand-proof/spaced-anchors.json --delay 24 --out ./tmp/spaced-1d
 barney eval spaced path/to/spaced-observations.json
 ```
 
-### Matched-budget admission ablation
+`--delay 24` and `--delay 168` run the selected test **immediately**. The command does not wait. To measure actual retention, invoke it after the intended interval. Without `--delay`, it runs only outstanding tests already due according to `trainedAt`. For the next retest, use the updated `spaced-anchors.json` and pass the previous `spaced-observations.json` via `--observations`. `barney eval spaced` summarizes the observations. See `spacedTransfer.ts`.
 
-Same cases and provider; only body-write mode differs:
+### Comparing admission policies on the same budget
+
+The evaluator uses the same cases and provider in both modes:
 
 ```bash
 barney eval admission --out ./tmp/admission-proof
 ```
 
-`lift_delta = gated_lift − selfreport_lift`. Positive ⇒ external admission helps (or at least does not lose) under matched budget.
+`lift_delta = gated_lift − selfreport_lift`. A positive value means `gated` achieved a larger improvement than `selfreport` on these cases.
 
-### Failure-weighted curriculum
+### Choosing cases for the next evaluation
 
-`experienceCurriculumSample.ts` reweights hard cases by recent fails / low lift / false-skill rate so scarce experience families run first. Four-hand accepts optional hints via the runner API (`curriculumHints` / `sampleSeed`).
+`experienceCurriculumSample.ts` gives more weight to cases with recent failures, low transfer gains or a high `false_skill_rate`. The evaluator accepts optional `curriculumHints` and `sampleSeed`.
 
-## Dream consolidation
+## Merging similar rules
 
-In idle, dream compress merges near-duplicate failure rules (`mergeFailureRules`) — consolidate failures, not only Shadow → heuristics.
+During idle time, the dream process calls `mergeFailureRules` to combine nearly identical failure rules.
 
 ## Metrics
 
+The four-run report computes all four rates below over `kernel-test` runs, not individual steps.
+
 | Metric | Meaning |
 |---|---|
-| `transfer_success_lift` | test pass rate: trained body − fresh body |
-| `recall_hit_rate` | steps where relevant memory was found |
-| `recall_used_rate` | steps where plan/act actually answered the recall |
-| `recall_helped` | causal help only (four-hand) |
-| spaced retention | lift across delays (holds / fades) |
-| `skill_reuse_rate` | fraction of **kernel-test** arms with `skill_reuse: 1` (verified/frozen skill recalled+used+success; may include same-turn promote) |
-| `false_skill_rate` | fraction of **kernel-test** arms with `skill_false: 1` (verified/frozen recalled+used+**fail**; quarantine used+fail does not count) |
+| `transfer_success_lift` | Pass rate with the trained body minus the pass rate with an empty body |
+| `recall_hit_rate` | Fraction of runs with `recall_hit: 1` |
+| `recall_used_rate` | Fraction of runs with `recall_used: 1` |
+| `recall_helped` | For `kernel-test`, a pass with `recall_used: 1` while `kernel-fresh` fails |
+| Spaced retention | How `transfer_success_lift` changes over time |
+| `skill_reuse_rate` | Fraction of runs with `skill_reuse: 1` |
+| `false_skill_rate` | Fraction of runs with `skill_false: 1` |
 
-`house-merge` may keep `skillReuseRate: 0` while `transfer_success_lift: 1` — that is the **lesson/memory** layer, not a bug. `house-redact` seeds `house-redact-tokens` after train so the **SkillsLock** layer can be measured.
-| `shadow_to_rule` | fails → rules that later hit |
-| `calibration` (Brier) | stated P(success) from recalled rule conf / skill strength vs outcome; `overconfident:1` when pred≥0.7 and fail |
+Two other measures are separate from the four-run summary. `shadow_to_rule` tracks failures that led to rules retrieved on later tasks. `calibration` uses the Brier score, the squared difference between the predicted probability of success and the binary outcome.
 
-Confidence is not prose certainty. After review, DriveSolve logs `calibration: pred=… out=… brier=…` and episode markers `confPred:` / `calib:` / `overconfident:1`. Reinforcing a rule that was **used and still failed** cuts `conf:` (overconfidence penalty); reconfirm bumps it. Code: `calibration.ts`.
+After review, `DriveSolve` logs `calibration: pred=… out=… brier=…` and stores `confPred:` and `calib:` on the episode. It adds `overconfident:1` if the prediction was at least `0.7` and the task failed. A failed attempt after using a rule lowers its confidence (`conf:`). Confirmation raises it again. See `calibration.ts`.
 
-## Fayr alignment
-
-See [plasticity.md](plasticity.md) and `bio/fayr.md`.
-
-
-Back to [docs index](README.md).
+Related: [Plasticity](plasticity.md). Index: [Docs](README.md).

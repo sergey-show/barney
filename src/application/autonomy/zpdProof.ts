@@ -1,6 +1,6 @@
 /**
  * ZPD-3 executable proof: fail the old path, pass the new — review-by-result for drills.
- * DevOps path: script must emit both markers on stdout (kernel checks transcript/evidence).
+ * DevOps path: only the observed stdout of a direct shell invocation counts.
  * Soft path: OraclePort verifies fail/pass artifacts; same marker strings for SkillsLock.
  */
 
@@ -20,14 +20,20 @@ export type SoftZpdHarness = {
   recoveryNote?: string;
 };
 
+function classSlug(failClass: string): string {
+  return failClass.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-|-$/g, "") || "general";
+}
+
 export function zpd3ProofPath(failClass: string): string {
-  const safe = failClass.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-|-$/g, "") || "general";
-  return `proof-${safe}.py`;
+  return `proof-${classSlug(failClass)}.py`;
 }
 
 export function zpd3RecoveryPath(failClass: string): string {
-  const safe = failClass.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-|-$/g, "") || "general";
-  return `recovery-${safe}.md`;
+  return `recovery-${classSlug(failClass)}.md`;
+}
+
+export function zpd3HarnessPath(failClass: string): string {
+  return `soft-zpd-${classSlug(failClass)}.json`;
 }
 
 export type Zpd3ProofVerdict = {
@@ -118,74 +124,36 @@ export function judgeSoftZpd3(
   };
 }
 
-/** Kernel gate: ZPD-3 done only if script exists and both proof markers appear. */
+/** A single invocation, captured before stderr, tool annotations or model text are added. */
+export type ProofExecution = {
+  script: string;
+  exitCode: number;
+  stdout: string;
+};
+
+export function isProofCommand(command: string, failClass: string): boolean {
+  const match = /^python(?:3(?:\.\d+)?)?[ \t]+(?:\.\/)?([\w-]+\.py)$/.exec(command.trim());
+  return match?.[1] === zpd3ProofPath(failClass);
+}
+
 export function judgeZpd3Proof(input: {
   failClass: string;
-  evidence: string;
-  goal?: string;
+  script: string | null;
+  recovery: string | null;
+  execution?: ProofExecution;
 }): Zpd3ProofVerdict {
-  const script = zpd3ProofPath(input.failClass);
-  const recovery = zpd3RecoveryPath(input.failClass);
-  const blob = `${input.goal ?? ""}\n${input.evidence}`;
-  const hasScript = evidenceWrote(blob, script) || blob.includes(script);
-  const hasRecovery = evidenceWrote(blob, recovery) || blob.includes(recovery);
-  const failShown = blob.includes(ZPD_FAIL_MARK);
-  const passShown = blob.includes(ZPD_PASS_MARK);
-  if (!hasScript) {
-    return {
-      ok: false,
-      reason: `missing executable proof ${script}`,
-      hasScript: false,
-      failShown,
-      passShown,
-    };
-  }
-  if (!hasRecovery) {
-    return {
-      ok: false,
-      reason: `missing ${recovery}`,
-      hasScript: true,
-      failShown,
-      passShown,
-    };
-  }
-  if (!failShown) {
-    return {
-      ok: false,
-      reason: `proof did not show old-path fail (${ZPD_FAIL_MARK})`,
-      hasScript: true,
-      failShown: false,
-      passShown,
-    };
-  }
-  if (!passShown) {
-    return {
-      ok: false,
-      reason: `proof did not show new-path pass (${ZPD_PASS_MARK})`,
-      hasScript: true,
-      failShown: true,
-      passShown: false,
-    };
-  }
-  return {
-    ok: true,
-    reason: "fail+pass markers present",
-    hasScript: true,
-    failShown: true,
-    passShown: true,
-  };
-}
-
-function evidenceWrote(evidence: string, path: string): boolean {
-  const base = path.split("/").filter(Boolean).at(-1) ?? path;
-  const patterns = [
-    new RegExp(`(?:wrote|write|created|saved|fs_write)[^\\n]{0,80}${escapeReg(base)}`, "i"),
-    new RegExp(`(?:path|file)[=:\\s]+[^\\n]*${escapeReg(base)}`, "i"),
-    new RegExp(`\`${escapeReg(base)}\``),
-  ];
-  return patterns.some((re) => re.test(evidence));
-}
-
-function escapeReg(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const name = zpd3ProofPath(input.failClass);
+  const { execution } = input;
+  const lines = execution?.stdout.split(/\r?\n/) ?? [];
+  const fail = lines.indexOf(ZPD_FAIL_MARK);
+  const pass = lines.indexOf(ZPD_PASS_MARK);
+  const flags = { hasScript: Boolean(input.script?.trim()), failShown: fail >= 0, passShown: pass >= 0 };
+  const reject = (reason: string) => ({ ...flags, ok: false, reason });
+  if (!flags.hasScript) return reject(`missing executable proof ${name}`);
+  if (!input.recovery?.trim()) return reject(`missing ${zpd3RecoveryPath(input.failClass)}`);
+  if (!execution) return reject(`no direct execution of ${name}`);
+  if (execution.script !== input.script) return reject(`${name} changed after launch`);
+  if (execution.exitCode !== 0) return reject(`${name} exited with ${execution.exitCode}`);
+  if (fail < 0 || pass < 0 || pass < fail) return reject(`expected ${ZPD_FAIL_MARK} then ${ZPD_PASS_MARK} on stdout`);
+  return { ...flags, ok: true, reason: `${name} exited 0 with ordered fail+pass markers` };
 }

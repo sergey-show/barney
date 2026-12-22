@@ -3,6 +3,7 @@
  * Causal experience claim: transfer_success_lift = kernel-test − kernel-fresh.
  */
 
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -61,6 +62,8 @@ type ProviderSeed = {
 
 export type FourHandReport = {
   at: string;
+  /** Source checkout HEAD at startup, null if unavailable. Absent in older reports. */
+  codeRevision?: string | null;
   cases: FourHandCaseResult[];
   metrics: ReturnType<typeof summarizeExperienceMetrics>;
   verdict: "experience_helps" | "no_lift" | "experience_hurts" | "inconclusive";
@@ -71,8 +74,23 @@ export type FourHandReport = {
   spacedAnchors: SpacedAnchor[];
 };
 
+function sourceRevision(): string | null {
+  try {
+    // Never use a caller's repository when running from an installed package.
+    return execFileSync("git", ["--git-dir=.git", "rev-parse", "--verify", "HEAD"], {
+      cwd: join(import.meta.dir, "../../.."),
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2000,
+    }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function runFourHandCurriculum(opts: FourHandRunOptions = {}): Promise<FourHandReport> {
   const cases = selectCases(opts);
+  const codeRevision = sourceRevision();
   const scratch = opts.scratch ?? mkdtempSync(join(tmpdir(), "barney-fourhand-"));
   mkdirSync(scratch, { recursive: true });
   const provider = resolveProvider(opts);
@@ -81,11 +99,12 @@ export async function runFourHandCurriculum(opts: FourHandRunOptions = {}): Prom
 
   for (const item of cases) {
     console.error(`four-hand · ${item.id} · start`);
-    const { arms, trainHome } = await runCase(item, scratch, provider);
+    const { arms, trainHome, skillSeeded } = await runCase(item, scratch, provider);
     const transfer = transferSuccessLift(arms);
     const kernel = kernelLiftOnTest(arms);
     results.push({
       caseId: item.id,
+      skillSeeded,
       arms,
       transferSuccessLift: transfer,
       kernelLift: kernel,
@@ -111,6 +130,7 @@ export async function runFourHandCurriculum(opts: FourHandRunOptions = {}): Prom
   );
   const report: FourHandReport = {
     at,
+    codeRevision,
     cases: results,
     metrics,
     verdict: verdictOf(metrics.transferSuccessLift, results.length),
@@ -159,23 +179,39 @@ async function runCase(
   item: HardTransferCase,
   scratch: string,
   provider: ProviderSeed,
-): Promise<{ arms: ArmResult[]; trainHome: string }> {
+): Promise<{ arms: ArmResult[]; trainHome: string; skillSeeded: boolean }> {
   const arms: ArmResult[] = [];
+  let skillSeeded = false;
   const homeTrain = mkdtempSync(join(scratch, `${item.id}-train-home-`));
   setKernelAblationMode("kernel");
   const kernel = new Kernel(homeTrain);
   try {
     await bootWithProvider(kernel, provider);
+    const checks: string[] = [];
+    let trainOk = item.trainGoals.length > 0;
+    let attempts = 0;
     for (const [i, goal] of item.trainGoals.entries()) {
       const wt = mkdtempSync(join(scratch, `${item.id}-train-${i}-wt-`));
       item.setupTrain?.(wt);
       const trainRun = await kernel.createRun(goal, undefined, wt);
-      await kernel.send(trainRun.id.value, goal);
-      const trainOk = item.verifyTrain?.(wt);
-      console.error(`  train[${i}] ${trainOk?.ok ? "PASS" : "fail"} ${trainOk?.detail ?? ""}`);
+      const done = await kernel.send(trainRun.id.value, goal);
+      attempts += done.attempts;
+      const check = item.verifyTrain?.(wt);
+      if (!check?.ok) trainOk = false;
+      const detail = check ? `${check.ok ? "PASS" : "fail"} ${check.detail}` : "unverified: no verifyTrain";
+      const line = `train[${i}] ${detail}`;
+      checks.push(line);
+      console.error(`  ${line}`);
     }
-    if (item.skillSeed) {
+    arms.push({
+      arm: "kernel-train",
+      ok: trainOk,
+      detail: checks.join("; ") || "unverified: no training goals",
+      attempts,
+    });
+    if (trainOk && item.skillSeed) {
       const seeded = await seedVerifiedTransferSkill(kernel, item.skillSeed);
+      skillSeeded = true;
       console.error(`  skill-seed ${seeded.name} status=${seeded.status}`);
     }
     const testWt = mkdtempSync(join(scratch, `${item.id}-kernel-test-wt-`));
@@ -183,14 +219,8 @@ async function runCase(
     const testRun = await kernel.createRun(item.testGoal, undefined, testWt);
     const done = await kernel.send(testRun.id.value, item.testGoal);
     arms.push(scoreArm("kernel-test", item, testWt, done));
-    arms.unshift({
-      arm: "kernel-train",
-      ok: true,
-      detail: `trained ${item.trainGoals.length} goal(s) on ${homeTrain}`,
-      attempts: 0,
-    });
   } catch (err) {
-    arms.push(crashArm("kernel-train", err));
+    if (!arms.length) arms.push(crashArm("kernel-train", err));
     arms.push(crashArm("kernel-test", err));
   } finally {
     setKernelAblationMode(null);
@@ -198,7 +228,7 @@ async function runCase(
 
   arms.push(await runFreshArm("no-kernel", item, scratch, provider));
   arms.push(await runFreshArm("kernel-fresh", item, scratch, provider));
-  return { arms: annotateCausalHelp(arms), trainHome: homeTrain };
+  return { arms: annotateCausalHelp(arms), trainHome: homeTrain, skillSeeded };
 }
 
 /**
@@ -395,6 +425,7 @@ function verdictOf(lift: number, n: number): FourHandReport["verdict"] {
 export function formatFourHandReport(report: FourHandReport): string {
   const lines = [
     `four-hand experience · ${report.at}`,
+    ...(report.codeRevision ? [`code_revision: ${report.codeRevision}`] : []),
     `verdict: ${report.verdict}`,
     `transfer_success_lift: ${report.metrics.transferSuccessLift.toFixed(2)}`,
     `recall_hit_rate: ${report.metrics.recallHitRate.toFixed(2)}`,
@@ -406,6 +437,7 @@ export function formatFourHandReport(report: FourHandReport): string {
   ];
   for (const item of report.cases) {
     lines.push(`## ${item.caseId} · lift=${item.transferSuccessLift} kernelLift=${item.kernelLift}`);
+    if (item.skillSeeded != null) lines.push(`  skill_seeded: ${item.skillSeeded}`);
     for (const arm of item.arms) {
       const recall = arm.recallHit == null
         ? ""

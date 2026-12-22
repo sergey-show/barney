@@ -138,7 +138,7 @@ async function save(memories: MemoryRepository, key: string, agentId: string, it
   await memories.save(new MemoryNote({
     key,
     title: "Wakes",
-    body: formatWakes(items.slice(-80)),
+    body: formatWakes(items),
     tags: ["wake", "autonomy"],
     sourceAgentId: agentId,
   }));

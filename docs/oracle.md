@@ -1,78 +1,64 @@
-# Oracle (soft-domain grounding)
+# Soft-domain oracle
 
-**English** · Core stays immune; soft truth is not LLM-as-judge.
+**English** · [Русский](oracle.ru.md)
 
-Harbor/DevOps keep byte evidence (`evidenceWrote`, exit codes, `proof-*.py`).  
-Text/business domains use the same **binary PE** and **ZPD fail→pass** contract via `OraclePort`.
+`OraclePort` checks results against declared requirements. For example, a customer support reply can be checked for a ticket number, a deadline and a specific next step.
 
-## End-to-end path (target)
+DevOps and Harbor tasks can use file writes (`evidenceWrote`), exit codes and `proof-*.py` scripts. For a [full ZPD-3 exercise](autonomy.md), the kernel checks the files, the script's exit code and the order of markers in `stdout` from a single invocation.
 
-```
-goal (+ optional ```expectation JSON```)
-        │
-        ▼
-resolveExpectations ──null──► DevOps path unchanged
-        │
-        ▼ (soft)
-CompositeOracle / OraclePort.verify(last assistant)  ← inside persist loop
-        │
-        ├─► transcript: oracle: ok=… evidence
-        ├─► laziness → board blocker + frustration bump
-        ├─► outcomeOk requires oracle.ok
-        └─► computePredictionError({ oracle, plannedSuccess })
-        │
-Dream idle ──► compressSoftOracleRules(shadow) → samost
-Agenda ZPD-3 soft-* ──► harness JSON → judgeSoftZpd3 → SkillsLock markers
-```
+## How a response is checked
 
-## Contract
+1. `resolveExpectations` uses an explicit `ExpectationMatrix` or parses one from the goal. A `soft-` prefix alone does not supply a matrix. Without one, `DriveSolve` skips this check.
+2. `groundWithOracle` takes the last nonempty assistant response after removing reasoning blocks, or the supplied fallback text. `CompositeOracle` selects `JsonSchemaOracle` for `api_contract` and `TextAnalyticsOracle` for other domains.
+3. `OraclePort.verify` returns an `OracleVerdict`. `DriveSolve` records `oracle: ok=…` and the reasons in the transcript. Rejection changes the review to `fail`. A short response also sets `laziness`, adds a blocker to the board and raises the frustration score.
+4. A successful soft outcome requires `oracle.ok` and no operator correction. `computePredictionError` compares the verdict with the planned outcome.
 
-| Piece | Role |
-|---|---|
-| `ExpectationMatrix` | Declared plan (entities, bans, min tokens, anchors) |
-| `OraclePort.verify` | Deterministic / API fact → `OracleVerdict` |
-| `DriveSolve` | Soft goals only; devops never invent a matrix; oracle in-loop |
-| `JsonSchemaOracle` | `api_contract` domain JSON Schema subset |
-| `AutonomyScheduler` | Idle/study/self_run cooldowns (Kernel composition) |
-| `computePredictionError` | PE = plan≠fact when oracle rejects |
-| `judgeSoftZpd3` | Fail artifact must fail; pass must pass; emits `ZPD_PROOF fail/pass` |
-| `compressSoftOracleRules` | Dream offline compression into samost heuristics |
+During idle `dream`, `compressSoftOracleRules` can summarize rules for Samost. Agenda exercises use a separate check, `judgeSoftZpd3`.
 
-## Explicit matrix (recommended)
+## How to declare a matrix
 
-```markdown
-Write a complaint reply.
+Put the `expectation` block in the goal. `TextAnalyticsOracle` checks `requiredEntities` and `semanticAnchors` as case-insensitive substrings. It treats `forbiddenPatterns` as case-insensitive regular expressions, falling back to literal text for invalid expressions. `minTokens` counts whitespace-separated words, not model tokens.
 
-\`\`\`expectation
+````markdown
+Reply to a customer about a refund for ticket T-1. Give the SLA and the next step.
+
+```expectation
 {
   "domain": "text_analytics",
   "requiredEntities": ["ticket", "refund", "sla"],
   "forbiddenPatterns": ["as an ai", "dear valued"],
   "constraints": { "minTokens": 40, "semanticAnchors": ["next step"] }
 }
-\`\`\`
 ```
+````
 
-## Soft ZPD-3 harness
+## Soft ZPD-3 exercise
 
-For `failClass` matching `soft-*`, agenda asks for `soft-zpd-<class>.json`:
+In `soft` mode, write `recovery-<class>.md` and `soft-zpd-<class>.json` in the worktree root. For `soft-refund`, the JSON filename is `soft-zpd-soft-refund.json`. The kernel reads both files from disk and supplies `failClass` separately. You do not need to repeat the JSON in the reply.
 
 ```json
 {
-  "failArtifact": "As an AI I cannot help.",
-  "passArtifact": "Ticket T-1 … refund … SLA … Next step: …",
-  "expectations": { "requiredEntities": ["ticket", "refund", "sla"], "forbiddenPatterns": ["as an ai"], "constraints": { "minTokens": 30 } },
-  "recoveryNote": "…"
+  "failArtifact": "Dear valued customer, we received your refund request. Someone will get back to you soon.",
+  "passArtifact": "We received your refund request for ticket T-1 and confirmed the duplicate charge. Our SLA requires a response within two business days. Next step: our billing team will reverse the second charge and email you the transaction reference by Friday. You do not need to submit another request.",
+  "expectations": {
+    "domain": "text_analytics",
+    "requiredEntities": ["ticket", "refund", "sla"],
+    "forbiddenPatterns": ["as an ai", "dear valued"],
+    "constraints": { "minTokens": 40, "semanticAnchors": ["next step"] }
+  },
+  "recoveryNote": "Replace the generic greeting and vague promise with the ticket number, the SLA deadline and the next step. Name the team responsible for reversing the duplicate charge."
 }
 ```
 
-Kernel runs `TextAnalyticsOracle` — not a second LLM.
+When calling `judgeSoftZpd3` directly, supply a nonempty `recoveryNote`. During an autonomous exercise the kernel reads the note from `recovery-<class>.md`. The JSON field does not replace the file.
 
-## Non-goals (still)
+The judge checks both texts against the same matrix. Here `TextAnalyticsOracle` rejects `failArtifact` and accepts `passArtifact` without a second model. The judge emits `ZPD_PROOF fail=1` and `ZPD_PROOF pass=1` for those results.
 
-- BERTScore / embed distance (plug later behind `OraclePort`)
-- Agent-authored JS oracles in-process (use SPI shell `verify` for body plugins)
+## Limits
 
-## Curriculum
+- The text check does not verify facts or use BERTScore or embedding distance. For example, matching `sla` does not validate the stated deadline.
+- The kernel does not load agent-written JavaScript oracles into its process. Use the SPI shell `verify` command for body checks.
 
-`softTransferCurriculum.ts` — toxic-complaint fail→pass unit path.
+Related test cases: `softTransferCurriculum.ts`.
+
+Related: [Operator](operator.md) · [Autonomy](autonomy.md) · [SPI](spi.md)

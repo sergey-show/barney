@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { Agent } from "../domain/agent/Agent.ts";
 import { GuardPolicy } from "../domain/guard/GuardPolicy.ts";
 import { MemoryNote } from "../domain/memory/MemoryNote.ts";
@@ -29,11 +29,8 @@ import {
   proposeAgendaItem,
   type AgendaItem,
 } from "../application/autonomy/agenda.ts";
-import { judgeSoftZpd3, judgeZpd3Proof } from "../application/autonomy/zpdProof.ts";
-import { parseSoftZpdHarness } from "../application/autonomy/softZpdHarness.ts";
+import { DrillProof } from "../application/autonomy/DrillProof.ts";
 import { AutonomyScheduler } from "../application/autonomy/AutonomyScheduler.ts";
-import { parseExpectationMatrix } from "../application/context/expectationMatrix.ts";
-import { chooseZpdDepth } from "../application/autonomy/zpdDepth.ts";
 import {
   buildAdversarialTriggers,
   judgeFuzzOutcome,
@@ -51,7 +48,8 @@ import {
   gapsFromDomainSubBodies,
 } from "../application/autonomy/domainSubBodies.ts";
 import { MeshRuntime, type MeshLocalBody } from "../application/mesh/MeshRuntime.ts";
-import type { MeshSolveView } from "../application/mesh/types.ts";
+import type { MeshAssignment, MeshSolveView } from "../application/mesh/types.ts";
+import { MAX_RETURN_SKILLS, returnCapsule } from "../application/mesh/graftBack.ts";
 import { loadMcpConfig, listRemoteMcpUrls, mcpExposureMap } from "../application/mcp/mcpConfig.ts";
 import { CompositeOracle } from "../infrastructure/oracle/CompositeOracle.ts";
 import type { OraclePort } from "../application/ports.ts";
@@ -88,6 +86,7 @@ import {
   parseWakes,
   wakeMemoryKey,
   wakePrompt,
+  type WakeItem,
 } from "../application/autonomy/wake.ts";
 import { parseBacklog } from "../application/context/failureClass.ts";
 import {
@@ -132,7 +131,7 @@ import { DriveSolve } from "../application/usecases/DriveSolve.ts";
 import { EnsureDefaultAgent } from "../application/usecases/EnsureDefaultAgent.ts";
 import { FormAgentFromRun } from "../application/usecases/FormAgentFromRun.ts";
 import { StartRun } from "../application/usecases/StartRun.ts";
-import { SessionService } from "../application/services/SessionService.ts";
+import { BusyError, SessionService } from "../application/services/SessionService.ts";
 import type { TeamAgentView } from "../application/ports.ts";
 import { InMemoryEventBus } from "../infrastructure/events/InMemoryEventBus.ts";
 import { GitWorktree } from "../infrastructure/git/GitWorktree.ts";
@@ -204,6 +203,8 @@ export class Kernel {
   private seeded = false;
   private recovered = false;
   private readonly autonomy = new AutonomyScheduler();
+  private readonly activeDrills = new Map<string, DrillProof>();
+  private deliveringWakes = false;
   private readonly research = new CompositeResearch(new Context7FirstResearch(), new DuckDuckGoSearch());
   /** Session grants for fs_* paths outside the worktree (prefix → allowed). */
   private readonly outsideGrants = new Map<string, Set<string>>();
@@ -215,6 +216,9 @@ export class Kernel {
   /** Per-agent adversarial-fuzz cooldown state: agentId → (skillName → lastFuzzedMs). */
   private readonly fuzzState = new Map<string, Map<string, number>>();
   readonly mesh: MeshRuntime;
+  private meshWorkerBusy = false;
+  private receivingReturns?: Promise<void>;
+  private remoteRunId?: string;
 
   constructor(home = join(homedir(), ".barney")) {
     this.home = home;
@@ -277,13 +281,26 @@ export class Kernel {
       this.oracle,
       process.env.BARNEY_SPI_AFFECTS_OUTCOME === "1",
       createDefaultToolRegistry(),
-      {
+      this.mesh.enabled() ? {
         prepare: (goal, agentId, taskClass) => this.prepareMeshSolve(goal, agentId, taskClass),
+        assigned: (job, goal) => this.mesh.assignmentView(job, goal),
+        waitForRemote: async (view, goal, signal) => {
+          const reply = await this.mesh.waitForRemote(view, goal, signal);
+          if (reply) {
+            try {
+              await this.receiveMeshReturns();
+            } catch (err) {
+              console.error("mesh receive", err);
+            }
+          }
+          return reply;
+        },
         ingestOffers: (questId, agentId, taskClass) => this.ingestMeshOffers(questId, agentId, taskClass),
+        finishVerified: (view, goal, text, reused) => this.finishMeshSolve(view, goal, text, reused),
         publishAdmitted: (kind, title, body) => {
           this.mesh.publishCommons({ kind, admittedLocally: true, title, body });
         },
-      },
+      } : undefined,
       this.diagnosePort,
       (runId) => this.sandboxFor(runId),
     );
@@ -568,16 +585,34 @@ export class Kernel {
 
   /** Deliver due wakes; may resume at most one free session per call. */
   async deliverWakes(): Promise<string | null> {
+    if (this.deliveringWakes) return null;
+    this.deliveringWakes = true;
+    try {
+      return await this.deliverNextWake();
+    } finally {
+      this.deliveringWakes = false;
+    }
+  }
+
+  private async deliverNextWake(): Promise<string | null> {
     const agent = (await this.agents.list())[0];
     if (!agent) return null;
     const key = wakeMemoryKey(agent.id.value);
-    let items = parseWakes((await this.memories.get(key))?.body ?? "");
+    const load = async () => parseWakes((await this.memories.get(key))?.body ?? "");
+    const save = (items: WakeItem[]) => this.memories.save(new MemoryNote({
+      key,
+      title: "Wakes",
+      body: formatWakes(items),
+      tags: ["wake", "autonomy"],
+      sourceAgentId: agent.id.value,
+    }));
+    const items = await load();
     if (!items.some((item) => item.status === "armed")) return null;
 
     const processStatus = new Map<string, string>();
     const processLogs = new Map<string, string>();
     for (const item of items) {
-      if (!item.processId || processStatus.has(item.processId)) continue;
+      if (item.status !== "armed" || !item.processId || processStatus.has(item.processId)) continue;
       const proc = await this.processes.get(item.processId);
       processStatus.set(item.processId, proc?.status ?? "missing");
       processLogs.set(item.processId, await this.processes.logs(item.processId));
@@ -586,39 +621,48 @@ export class Kernel {
     const due = dueWakes(items, Date.now(), processStatus, processLogs);
     if (!due.length) return null;
 
-    let resumed: string | null = null;
+    let candidate: WakeItem | undefined;
+    const closed = new Set<string>();
+    const matched = new Set<string>();
     for (const wake of due) {
       const run = await this.runs.get(wake.runId);
       if (!run || run.status === "done" || run.status === "parked" || run.status === "failed") {
-        items = cancelWakesForRun(items, wake.runId);
+        closed.add(wake.runId);
         continue;
       }
-      const extra = wake.processId
-        ? `Process status: ${processStatus.get(wake.processId) ?? "unknown"}`
-        : "";
-      run.append("system", `Wake fired: ${wake.id} (${wake.kind}) — ${wake.reason}${extra ? `\n${extra}` : ""}`);
-      await this.runs.save(run);
-      items = markWakeFired(items, wake.id);
-      this.events.publish([event("wake.fired", { wakeId: wake.id, runId: wake.runId, kind: wake.kind })]);
-
-      if (!resumed && !this.sessionService.isBusy() && !this.sessionService.isRunning(wake.runId)) {
-        try {
-          await this.sessionService.prompt(wake.runId, wakePrompt(wake, extra));
-          resumed = wake.id;
-        } catch (err) {
-          console.error("wake resume", err);
-        }
-      }
+      if (wake.kind === "process_log" && !wake.matchedAt) matched.add(wake.id);
+      if (run.status === "ready") candidate ??= wake;
     }
-
-    await this.memories.save(new MemoryNote({
-      key,
-      title: "Wakes",
-      body: formatWakes(items.slice(-80)),
-      tags: ["wake", "autonomy"],
-      sourceAgentId: agent.id.value,
-    }));
-    return resumed;
+    if (closed.size || matched.size) {
+      let current = await load();
+      for (const runId of closed) current = cancelWakesForRun(current, runId);
+      const matchedAt = new Date().toISOString();
+      await save(current.map((item) => matched.has(item.id) && item.status === "armed"
+        ? { ...item, matchedAt } : item));
+    }
+    if (!candidate || this.sessionService.isBusy()) return null;
+    const wake = candidate;
+    const extra = wake.processId ? `Process status: ${processStatus.get(wake.processId) ?? "unknown"}` : "";
+    try {
+      await this.sessionService.prompt(wake.runId, wakePrompt(wake, extra), {
+        whenBusy: "reject",
+        claimWake: async () => {
+          const run = await this.runs.get(wake.runId);
+          const current = await load();
+          if (run?.status !== "ready" || !current.some((item) => item.id === wake.id && item.status === "armed")) {
+            throw new BusyError(wake.runId, "wake no longer available");
+          }
+          await save(markWakeFired(current, wake.id));
+          run.append("system", `Wake fired: ${wake.id} (${wake.kind}) — ${wake.reason}${extra ? `\n${extra}` : ""}`);
+          await this.runs.save(run);
+          this.events.publish([event("wake.fired", { wakeId: wake.id, runId: wake.runId, kind: wake.kind })]);
+        },
+      });
+      return wake.id;
+    } catch (err) {
+      if (!(err instanceof BusyError)) console.error("wake resume", err);
+      return null;
+    }
   }
 
   private async writeExperiencePulse(agentId: string): Promise<void> {
@@ -812,7 +856,10 @@ export class Kernel {
   async importCapsule(agentId: string, capsule: ExternalCapsule): Promise<{ admit: boolean; reason: string }> {
     const agent = await this.agents.get(agentId);
     if (!agent) return { admit: false, reason: "graft · unknown agent" };
-    const decision = admitGraft({ capsule, targetTaskClass: agent.taskClass });
+    let decision = admitGraft({ capsule, targetTaskClass: agent.taskClass });
+    if (decision.admit && (await this.memories.get(skillBodyKey(decision.record.name)) || this.skills.get(decision.record.name))) {
+      decision = { admit: false, reason: "graft · local skill already exists" };
+    }
     // Always record provenance — admit or reject — so the ledger can audit grafts.
     await this.memories.save(new MemoryNote({
       key: slugKey(`autonomy/graft/${new Date().toISOString().slice(0, 13)}/${capsule.name}`),
@@ -877,9 +924,69 @@ export class Kernel {
     try {
       const body = await this.loadMeshBody();
       this.mesh.tick(body);
+      await this.receiveMeshReturns();
+      if (this.meshWorkerBusy || this.sessionService.isBusy()) return;
+      const job = this.mesh.claimRemote();
+      if (job) await this.runMeshAssignment(job, body.agentId);
     } catch (err) {
       console.error("mesh tick", err);
     }
+  }
+
+  private async runMeshAssignment(job: MeshAssignment, agentId: string): Promise<void> {
+    this.meshWorkerBusy = true;
+    try {
+      // A shared quest never supplies the worker's cwd, agent or granted paths.
+      const run = await this.createRun(job.goal, agentId);
+      const id = run.id.value;
+      this.remoteRunId = id;
+      await this.setSandbox(id, { enabled: true });
+      const monitor = setInterval(() => {
+        const current = this.mesh.bus?.readQuest(job.questId);
+        if (Date.now() >= job.deadline || current?.phase === "ABORT" || current?.claimId !== job.claimId
+          || current.goal !== job.goal || current.executorMeshId !== this.mesh.meshId()) {
+          this.sessionService.cancel(id);
+        }
+      }, 250);
+      try {
+        await this.sessionService.prompt(id, job.goal, { whenBusy: "reject", meshAssignment: job });
+      } finally {
+        clearInterval(monitor);
+      }
+    } finally {
+      this.meshWorkerBusy = false;
+      const id = this.remoteRunId;
+      this.remoteRunId = undefined;
+      const result = this.mesh.endRemote(job);
+      if (id && result.commit?.meshId === this.mesh.meshId() && result.claimId === job.claimId) {
+        await this.sessionService.close(id);
+      } else if (id && !this.sessionService.isRunning(id)) {
+        const run = await this.runs.get(id);
+        if (run && run.status !== "done" && run.status !== "failed" && run.status !== "parked") {
+          this.events.publish(run.park("mesh remote turn ended without a verified result"));
+          await this.runs.save(run);
+        }
+      }
+    }
+  }
+
+  private async finishMeshSolve(view: MeshSolveView, goal: string, text: string, reused: string[]): Promise<void> {
+    const offers: ExternalCapsule[] = [];
+    for (const name of new Set(reused)) {
+      if (view.role !== "executor" || offers.length >= MAX_RETURN_SKILLS) break;
+      const note = await this.memories.get(skillBodyKey(name));
+      if (!note) continue;
+      const capsule = returnCapsule(parseSkillBody(note.body, name), (value) => this.mask(value));
+      if (capsule) offers.push(capsule);
+    }
+    this.mesh.finishVerified(view, goal, this.mask(text), offers);
+  }
+
+  private receiveMeshReturns(): Promise<void> {
+    return this.receivingReturns ??= this.mesh.receiveReturns(async (capsule) => {
+      const agent = await this.ensureAgent.execute();
+      await this.importCapsule(agent.id.value, capsule);
+    }).finally(() => { this.receivingReturns = undefined; });
   }
 
   private async loadMeshBody(): Promise<MeshLocalBody> {
@@ -950,55 +1057,31 @@ export class Kernel {
         tags: ["agenda", "autonomy"],
         sourceAgentId: agentId,
       }));
-      const done = await this.send(created.id.value, goal);
-      let ok = done.status === "done";
-      let dropReason = "";
-      // Autonomy closure: self_run done ≡ ZPD-3 proof markers; else drop.
-      if (ok && zpd !== 3) {
-        ok = false;
-        dropReason = "self_run requires ZPD-3";
-        done.append("system", `zpd3_proof: fail · ${dropReason}`);
-      } else if (ok) {
-        const evidence = done.transcript
-          .map((item) => `${item.kind}: ${item.text}`)
-          .join("\n");
-        // Adaptive ZPD depth: soft vs full chosen per task, not per failClass prefix.
-        // Soft path requires an oracle; full path falls back to ZPD-3 transcript proof.
-        const depth = chooseZpdDepth({
-          failClass,
-          goal,
-          hasExpectationsMatrix: parseExpectationMatrix(goal) !== null,
-          hasOracle: this.oracle !== null,
-        });
-        if (depth === "soft") {
-          const harness = parseSoftZpdHarness(evidence, failClass);
-          const soft = harness
-            ? judgeSoftZpd3(this.oracle, harness)
-            : {
-              ok: false,
-              reason: "missing soft-zpd harness JSON (failArtifact/passArtifact/expectations)",
-            };
-          if (!soft.ok) {
-            ok = false;
-            dropReason = soft.reason;
-            done.append("system", `zpd3_soft: fail · ${soft.reason}`);
-          } else {
-            done.append("system", `zpd3_soft: pass · ${soft.reason}`);
-            if ("evidenceLine" in soft && soft.evidenceLine) {
-              done.append("system", soft.evidenceLine);
-            }
-          }
-        } else {
-          const proof = judgeZpd3Proof({ failClass, evidence, goal });
-          if (!proof.ok) {
-            ok = false;
-            dropReason = proof.reason;
-            done.append("system", `zpd3_proof: fail · ${proof.reason}`);
-          } else {
-            done.append("system", `zpd3_proof: pass · ${proof.reason}`);
-          }
+      if (zpd !== 3) throw new Error("self_run requires ZPD-3");
+      const runId = created.id.value;
+      // Older agenda rows only encoded the selected mode in the exercise heading.
+      const soft = drill?.zpdDepth ? drill.zpdDepth === "soft" : goal.startsWith("Autonomy drill (ZPD-3 soft)");
+      const proof = new DrillProof(failClass, soft, (name) => {
+        const path = join(created.worktreePath, name);
+        try {
+          const stat = lstatSync(path);
+          if (!stat.isFile() || stat.size > 200_000) return null;
+          return readFileSync(path, "utf8");
+        } catch {
+          return null;
         }
+      }, this.oracle);
+      if (!soft) await this.setSandbox(runId, { enabled: true });
+      this.activeDrills.set(runId, proof);
+      let done: Run;
+      try {
+        done = await this.sessionService.prompt(runId, goal, { whenBusy: "reject", drill: proof });
+      } finally {
+        this.activeDrills.delete(runId);
       }
+      // A reviewed turn returns ready, not done. Only close this private drill after proof.
+      const ok = proof.passed(done);
+      if (ok) await this.sessionService.close(runId);
       items = markAgenda(items, agendaId, {
         status: ok ? "done" : "dropped",
         runId: created.id.value,
@@ -1014,7 +1097,7 @@ export class Kernel {
           failClass,
           ok ? "done" : "dropped",
           "zpd3",
-          ...(dropReason ? ["zpd3-unproven"] : []),
+          ...(!ok ? ["zpd3-unproven"] : []),
         ],
         sourceAgentId: agentId,
         sourceRunId: created.id.value,
@@ -1282,7 +1365,7 @@ export class Kernel {
       runId,
       signature,
       command: opts?.command,
-      amend: opts?.amend ?? true,
+      amend: runId !== this.remoteRunId && (opts?.amend ?? true),
       agentId: run?.agentId,
     });
   }
@@ -1304,20 +1387,24 @@ export class Kernel {
   }
 
   workspaceFor(root: string, runId?: string): NodeWorkspace {
+    const remote = runId !== undefined && runId === this.remoteRunId;
     return new NodeWorkspace(
       root,
       (text, path) => this.mask(text, path),
-      (text) => this.reveal(text),
+      (text) => remote ? text : this.reveal(text),
       {
+        worktreeOnly: remote,
         isAllowed: (abs) => this.outsideAllowed(runId, abs),
         secretAllowed: (rel) => this.secretAllowed(runId, rel),
         sandbox: () => this.sandboxFor(runId),
+        onShellStart: (command) => runId ? this.activeDrills.get(runId)?.onShellStart(command) : undefined,
       },
     );
   }
 
   sandboxFor(runId?: string): { enabled: boolean; egress: string[] } {
     if (!runId) return { enabled: false, egress: [] };
+    if (runId === this.remoteRunId) return { enabled: true, egress: [] };
     const owner = this.children.parentOf(runId) ?? runId;
     const cached = this.sessionSandbox.get(owner);
     if (cached) return { enabled: cached.enabled, egress: [...cached.egress] };

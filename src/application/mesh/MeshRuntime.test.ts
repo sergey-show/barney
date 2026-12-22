@@ -1,9 +1,10 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import type { SkillBodyRecord } from "../context/bodyStability.ts";
 import { MeshRuntime } from "./MeshRuntime.ts";
+import { returnCapsule } from "./graftBack.ts";
 
 const skill = (over: Partial<SkillBodyRecord> = {}): SkillBodyRecord => ({
   name: "shell-openssl-decrypt",
@@ -91,4 +92,140 @@ test("commons publish requires local admission", () => {
     body: "klass=shell openssl",
   }).admit).toBe(true);
   expect(a.viewFor("openssl").commons).toContain("mesh_commons");
+});
+
+function arena() {
+  const pair = homes();
+  const { a, b, bodyA, bodyB } = pair;
+  const quest = a.openQuest("parse a report", "shell", 2_000);
+  a.submitBid(quest.id, bodyA);
+  b.submitBid(quest.id, bodyB);
+  expect(() => b.elect(quest.id)).toThrow(/herald/);
+  a.elect(quest.id);
+  return { ...pair, quest, view: b.viewFor(quest.goal) };
+}
+
+test("overlapping prepares and heartbeat bids share one election for the same goal", async () => {
+  const { a, b, bodyA, bodyB } = homes();
+  const goal = "parse a report";
+  const herald = { ...bodyA, taskClass: "shell" };
+  b.heartbeat(bodyB);
+  const opened = a.prepare(goal, herald);
+  b.tick(bodyB);
+  const [advisor, executor] = await Promise.all([opened, b.prepare(goal, bodyB)]);
+  expect(advisor.role).toBe("advisor");
+  expect(executor.role).toBe("executor");
+  expect(advisor.questId).toBe(executor.questId);
+  expect(a.bus!.listQuests()).toHaveLength(1);
+  expect(a.bus!.readQuest(executor.questId!)?.bids).toHaveLength(2);
+});
+
+test("finish is bound to the exact goal, quest and current executor", () => {
+  const { a, b, quest, view } = arena();
+  expect(b.viewFor("parse").questId).toBeUndefined();
+  expect(b.viewFor("unrelated").questId).toBeUndefined();
+  expect(() => b.finishVerified(view, "different", "wrong")).toThrow(/goal/);
+  expect(() => b.postArena(quest.id, "COMMIT", "bypass")).toThrow(/commit/);
+  a.finishVerified(a.viewFor(quest.goal), quest.goal, "advisor");
+  const current = a.bus!.readQuest(quest.id)!;
+  a.bus!.writeQuest({ ...current, executorMeshId: a.meshId() });
+  expect(() => b.finishVerified(view, quest.goal, "stale")).toThrow(/executor/);
+  expect(a.bus!.readArena(quest.id)).toEqual([]);
+  expect(a.bus!.readQuest(quest.id)?.phase).toBe("ARENA");
+});
+
+test("the deadline applies before a herald tick and ABORT cannot be resurrected", () => {
+  const { a, b, bodyA, advance, quest, view } = arena();
+  advance(2_000);
+  expect(() => b.finishVerified(view, quest.goal, "late")).toThrow(/expired/);
+  a.tick(bodyA);
+  expect(() => b.finishVerified(view, quest.goal, "late")).toThrow(/ABORT/);
+  expect(a.bus!.readQuest(quest.id)?.phase).toBe("ABORT");
+  expect(a.bus!.readArena(quest.id)).toEqual([]);
+});
+
+test("a stale herald timeout cannot overwrite a concurrent executor commit", () => {
+  const { a, b, bodyA, bodyB, advance, quest } = arena();
+  const stale = a.bus!.readQuest(quest.id)!;
+  b.commit(quest.id, "result");
+  expect(() => a.close(quest.id)).toThrow(/executor/);
+  advance(2_100);
+  spyOn(a.bus!, "readQuest").mockReturnValueOnce(stale);
+  a.tick(bodyA);
+  expect(a.bus!.readQuest(quest.id)?.phase).toBe("COMMIT");
+  b.tick(bodyB);
+  b.tick(bodyB);
+  expect(a.bus!.readQuest(quest.id)?.phase).toBe("CLOSED");
+  expect(a.bus!.readArena(quest.id).map((m) => m.body)).toEqual(["result"]);
+});
+
+test("interrupted log append recovers only from a persisted commit on the executor", () => {
+  const { a, b, bodyA, bodyB, quest, view } = arena();
+  spyOn(b.bus!, "appendArena").mockImplementationOnce(() => { throw new Error("offline"); });
+  expect(() => b.finishVerified(view, quest.goal, "result")).toThrow(/offline/);
+  a.tick(bodyA);
+  expect(a.bus!.readQuest(quest.id)?.phase).toBe("COMMIT");
+  expect(a.bus!.readArena(quest.id)).toEqual([]);
+  b.tick(bodyB);
+  expect(a.bus!.readQuest(quest.id)?.phase).toBe("CLOSED");
+  expect(a.bus!.readArena(quest.id).map((m) => m.body)).toEqual(["result"]);
+});
+
+test("the shared circle cannot opt a worker into remote execution", () => {
+  const { a, b, bodyA, bodyB } = homes();
+  a.heartbeat(bodyA);
+  a.trust(b.meshId());
+  const q = a.openQuest("make a report", "shell");
+  b.tick(bodyB);
+  expect(a.bus!.readQuest(q.id)?.bids[0]?.mode).toBe("advise");
+  expect(a.elect(q.id).phase).toBe("SOLO");
+  expect(b.claimRemote()).toBeNull();
+});
+
+test("only one worker may claim an election; cancellation prevents a late commit", async () => {
+  const { a, b, bodyA, bodyB, root } = homes();
+  const opts = { home: b.home, root, executeFrom: [a.meshId()], now: () => Date.parse("2026-12-22T12:00:00Z") };
+  const worker = new MeshRuntime(opts);
+  a.heartbeat(bodyA);
+  const q = a.openQuest("make a report", "shell");
+  worker.tick(bodyB);
+  expect(a.elect(q.id).executorMeshId).toBe(worker.meshId());
+  const job = worker.claimRemote()!;
+  expect(job.questId).toBe(q.id);
+  expect(new MeshRuntime(opts).claimRemote()).toBeNull();
+  expect(() => worker.assignmentView(job, "another goal")).toThrow(/invalid assignment/);
+  expect(() => worker.commit(q.id, "no claim")).toThrow(/claim/);
+  const view = worker.assignmentView(job, job.goal);
+  const abort = new AbortController();
+  abort.abort();
+  expect(await a.waitForRemote(a.viewFor(q.goal), q.goal, abort.signal)).toBeNull();
+  expect(() => worker.finishVerified(view, job.goal, "late")).toThrow(/ABORT/);
+  expect(worker.endRemote(job).phase).toBe("ABORT");
+});
+
+test("GRAFT_BACK recovers after interrupted close; only the herald can consume intact capsules", async () => {
+  const { a, b, bodyB, quest, view } = arena();
+  const capsule = returnCapsule(skill({ name: "report", procedure: ["Summarize /tmp/input", "Verify password=private"] }), (s) => s)!;
+  expect(capsule.procedure).toEqual(["Summarize <binding>", "Verify password [redacted]"]);
+  expect(returnCapsule(skill({ status: "quarantine" }), (s) => s)).toBeNull();
+  const bus = b.bus!;
+  const write = bus.writeQuest.bind(bus);
+  const fail = spyOn(bus, "writeQuest").mockImplementation((q) => {
+    if (q.phase === "CLOSED") throw new Error("offline");
+    write(q);
+  });
+  expect(() => b.finishVerified(view, quest.goal, "ok", [capsule, { ...capsule, name: "other" }])).toThrow(/offline/);
+  expect(bus.readQuest(quest.id)?.phase).toBe("GRAFT_BACK");
+  fail.mockRestore();
+  b.tick(bodyB);
+  const saved = bus.readQuest(quest.id)!;
+  expect(saved.phase).toBe("CLOSED");
+  expect(bus.readArena(quest.id).filter((m) => m.kind === "COMMIT")).toHaveLength(1);
+  bus.writeCapsule(saved.graftBack!.hashes[1]!, { ...capsule, skillMd: "changed" });
+  const names: string[] = [];
+  await b.receiveReturns(async (cap) => { names.push(cap.name); });
+  expect(names).toEqual([]);
+  await a.receiveReturns(async (cap) => { names.push(cap.name); });
+  await a.receiveReturns(async (cap) => { names.push(cap.name); });
+  expect(names).toEqual(["report"]);
 });

@@ -1,32 +1,42 @@
-# Plugins
+# Body plugins and skills
 
 **English** · [Русский](plugins.ru.md)
 
-A plugin is a capability in the **body**, not in the kernel. Barney can read it, open its UI, or grow a new one after a recovery that worked.
+Add a plugin:
 
-Prefer a plugin or skill over a new MCP server. See [MCP](mcp.md) only when an external stdio process is required.
+1. Create `~/.barney/plugins/<name>/`.
+2. Add `plugin.json` and `SKILL.md`. Add `ui.html` if you want a portal panel.
+3. Refresh **Settings → Plugins** or call `plugin_list`. No restart is required.
+4. Record the change in the Git repository under `~/.barney` with `self_commit`, or wait for an idle `become:` commit.
 
-**Not shell-hooks.** Extensibility is **SPI providers** (`docs/spi.md`) + **skills/plugins** on disk — never dynamic agent JS rewriting the kernel, and not `experimental.hook` process spawns as the plugin model.
+Plugins add skills and panels without changing the kernel. The kernel does not load agent-authored JavaScript. Use [MCP](mcp.md) when you need an external process that communicates over `stdio`.
 
-## Where they live
+## Plugin directory layout
 
-```
+```text
 ~/.barney/plugins/<name>/
   plugin.json      # name, version, description, optional ui
-  SKILL.md         # or PLUGIN.md — what to do
+  SKILL.md         # or PLUGIN.md
   ui.html          # optional portal UI
   mcp.json         # optional MCP recipe
 ```
 
-Legacy overlays are also scanned (Barney plugins win on a name clash):
+The catalog also scans these directories. If names collide, the plugin in `~/.barney/plugins/` takes precedence:
 
 - `~/.barney/skills/`
 - `~/.barney/mcp/`
-- AgentSkills from Claude / Codex / Claw (and similar host folders) if present
+- host skill folders, if present:
+  - `~/.claude/skills`
+  - `~/.config/opencode/skills`
+  - `~/.opencode/skills`
+  - `~/.agents/skills`
+  - `~/.openclaw/skills`
+  - `~/.claw/skills`
+  - `~/.codex/skills`
 
-The Web **Settings → Plugins** list is this catalog. There is no separate “install plugin” form: drop files into the body, or ask Barney to write them.
+There is no separate installation form. Add the files yourself or ask Barney to write them.
 
-## Manifest
+## Manifest fields
 
 `plugin.json`:
 
@@ -39,35 +49,32 @@ The Web **Settings → Plugins** list is this catalog. There is no separate “i
 }
 ```
 
-The name is kebab-case (`file-viewer`). `SKILL.md` may use AgentSkills frontmatter (`name`, `description`); `{baseDir}` in the body is replaced with the plugin directory.
+Use a kebab-case name (`file-viewer`). `SKILL.md` may use AgentSkills frontmatter (`name`, `description`). Barney replaces `{baseDir}` in the skill text with the plugin directory.
 
-A learned skill from a recovery is written as `learned-<failure-class>` and starts in **quarantine**. Until it is promoted, Barney will not offer it in the catalog or run it.
+## Quarantine and access
 
-## Operator
+A skill learned after a successful recovery (`learned-<failure-class>`) starts in `quarantine`. The same applies when `plugin_write` creates a new skill record. Listing a plugin does not grant permission to use it.
 
-1. Create `~/.barney/plugins/<name>/`.
-2. Add `plugin.json` and `SKILL.md` (and `ui.html` if you want a portal panel).
-3. Restart is not required: the next `plugin_list` / Settings refresh sees the folder.
-4. Body git under `~/.barney` records the change (`self_commit` / idle `become:`).
+- **Settings → Plugins**, `GET /api/plugins`, `GET /api/skills` and `plugin_list` show the full catalog, including quarantined entries.
+- `DriveSolve` omits quarantined entries from the skill catalog in the model prompt. A memory hint may still mention them. Only `verified` and `frozen` skills are eligible for `SkillsLock`.
+- While a named skill is in `quarantine`, `DriveSolve` blocks `plugin_read` and `plugin_open` and their `skill_read` and `skill_open` aliases. This check does not block `plugin_write` or `skill_write`. Writes require a prior catalog listing and preserve the existing status.
 
-## Agent
+## Agent plugin tools
 
-On a full turn Barney can:
-
-| Tool | What it does |
+| Tool | Action |
 |---|---|
-| `plugin_list` | Catalog in `~/.barney` and overlays |
-| `plugin_read` | Skill body or a file inside the plugin |
+| `plugin_list` | List all discovered plugins |
+| `plugin_read` | Read the skill text or a file inside the plugin |
 | `plugin_write` | Create or update a file under `~/.barney/plugins/<name>/` |
-| `plugin_open` | Open `ui.html` in the portal (or the markdown if there is no UI) |
+| `plugin_open` | Open the panel in the portal, or show the Markdown file if there is no panel |
 
-Typical growth:
+To reuse or extend a plugin:
 
-1. `plugin_list` — do not invent a duplicate.
-2. `plugin_read` — follow an existing scheme.
-3. If nothing fits and a recovery actually worked — write a small skill, not a new MCP.
-4. `plugin_open` when the operator should see a panel.
+1. Call `plugin_list` to check for an existing plugin.
+2. If a suitable plugin is available for use, read its instructions with `plugin_read`.
+3. If nothing fits and a recovery worked, save the procedure with `plugin_write`.
+4. Once the plugin is out of quarantine, use `plugin_open` to show its panel to the operator.
 
-`plugin_write` writes to the body. It cannot patch `src/`. Self-authored plugins stay in quarantine until they prove themselves.
+`plugin_write` writes only inside the plugin directory. It cannot patch `src/`.
 
 Index: [Docs](README.md) · [Tools](tools.md).

@@ -2,48 +2,42 @@
 
 **English** · [Русский](plasticity.ru.md)
 
-The kernel is an immutable brainstem. **Cortical plasticity** lives in the body: weights, pruning, sleep, environment binding.
+Plasticity updates skill weights and rules in the agent's body without modifying the kernel.
 
-> A synapse strengthens only when recall changed the outcome.  
-> Unused weight decays.  
-> Conflicts resolve by utility (duel).  
-> Structure (the kernel) changes only via a human release.
+`reconsolidateSkill` increases the weight of a recalled skill when the agent uses it and the task succeeds. It does not require `recall_helped=1`. A successful task alone cannot establish whether recall changed the outcome.
+
+The four-hand evaluation tests that question separately. It sets `recall_helped=1` when `kernel-test` uses recalled experience and passes while `kernel-fresh` fails. Without this comparison the marker can remain `?`.
 
 ## Mechanisms
 
 | Mechanism | Behaviour |
 |---|---|
-| **Hebbian utility** | `strength + wins/transfers − fails − age` |
-| **Reconsolidation** | On recall: used+pass ↑ · used+fail ↓ · ignored slight ↓ |
-| **Metaplasticity** | Write pressure from frustration/gaps — calm days suppress rules |
-| **Prune / archive** | Low utility → archived in idle sleep |
-| **Duel** | Two skills of the same class+mode → higher utility wins |
-| **Env binding** | A skill with the wrong host env is not recalled |
-| **Unfreeze** | Frozen skill with a fail streak can demote to verified |
+| Hebbian utility | `strength + 0.15 × wins + 0.35 × transfers − 0.25 × fails − ageInDays / 30` |
+| Reconsolidation | For a recalled, non-archived skill, `strength` changes by `+0.12` on use and success, `−0.18` on use and failure, or `−0.04` if unused. It stays between 0 and 1. |
+| Metaplasticity | Frustration, gaps and repeated failures increase `plasticWritePressure`. |
+| Pruning and archiving | Idle maintenance considers status, age and utility. Frozen skills are exempt from archiving. |
+| Duel | Compare two skills of the same class and mode by utility. The loser becomes `deprecated`. |
+| Environment binding | `filterSkillsForRecall` excludes skills incompatible with the host environment. |
+| Unfreeze | A `frozen` skill can return to `verified` after at least three failures if failures outnumber wins. |
 
-Code: `src/application/plasticity/plasticity.ts`  
-Idle item: `plastic_sleep` (after dream, before absorb / self-run / study).
+Code: `src/application/plasticity/plasticity.ts`.
+`plastic_sleep` can run after 20 minutes idle, at least 45 minutes apart, when `needsPlasticSleep` reports work.
 
 ## Relation to other laws
 
-1. Loop — turn markers  
-2. [Experience](experience.md) — rare write, mandatory recall, transfer lift  
-3. [Autonomy](autonomy.md) — agenda  
-4. **Plasticity** — strengthen / forget / consolidate  
+[Experience](experience.md) describes recall and transfer to new tasks. [Autonomy](autonomy.md) describes how the kernel schedules maintenance alongside agenda work.
 
-Without transfer lift, pruning is risky — it can drop weight that never got a chance to prove itself.
+## Related checks
 
-## Fayr alignment
-
-| Fayr | In code |
+| Check | Implementation |
 |---|---|
-| Prediction error | `predictionError.ts` → write gate |
-| External body admission | `bodyAdmission.ts` (gated vs selfreport) |
-| Top-k by weight × similarity | `weightedRecall.ts` |
+| Prediction error | `predictionError.ts` |
+| Admission of external records | `bodyAdmission.ts` |
+| Top-k by weight times similarity | `weightedRecall.ts` |
 | Procedural skill | `LessonTrail.procedure` |
 | Dream merge | `mergeFailureRules` |
-| Causal `recall_helped` | four-hand; never from pass alone |
+| Effect of recall (`recall_helped`) | `fourHandRunner.ts` |
 | Spaced retention | `spacedTransfer.ts` |
-| Sanitize law | masks → `<your-…>` writes → tree-wide verify (`secretSanitize.ts`) |
+| Secret removal | `secretSanitize.ts` |
 
-Back to [docs index](README.md).
+Index: [Docs](README.md).

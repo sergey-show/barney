@@ -1,89 +1,86 @@
 # Operator guide
 
-**English** · How Self, board, oracle, and PE show up while you work.
+**English** · [Русский](operator.ru.md)
 
-## Surfaces
+## Check session status
 
-| Surface | What you see |
+| Interface | What you see |
 |---|---|
-| Web **Self** pane | Compass, light/shadow, **task board**, existence, episodes (+ next hint) |
-| Chat chips | Latest `oracle:` / `prediction_error:` from the transcript |
-| CLI `/status` | Status + last oracle/PE lines |
-| CLI `/self` | Board, existence, compass, last episode hint |
+| Web **Self** pane | Compass, Light and Shadow, task board, existence, episodes and the next suggested action |
+| Chat indicators | Latest `oracle:` and `prediction_error:` entries from the transcript |
+| CLI `/status` | Task status and the latest oracle and prediction error (PE) entries |
+| CLI `/self` | Task board, existence, compass and the hint from the latest episode |
 
-## Soft vs DevOps
+DevOps tasks use recorded results such as file writes and exit codes, plus structural checks during Review. For tasks such as writing a customer reply, an exit code cannot establish success. Specify the criteria in a fenced `expectation` block containing JSON. A `soft_*` token alone does not define any criteria. When these checks apply, `outcomeOk` requires a passing `OraclePort` verdict. A failed check can trigger another attempt in the same turn. See [Oracle](oracle.md).
 
-- **DevOps**: byte evidence + structural Review. Soft matrix is **not** invented from bare `soft_*` tokens.
-- **Soft**: declare ```expectation JSON```. `OraclePort` owns `outcomeOk`. Failures reopen the same-turn persist loop.
+## Answer a tool approval request
 
-## Permissions / doom
+When `run.approval_needed` arrives, check the tool and signature before you respond.
 
-| Layer | Role |
+- **HTTP server:** While the step is waiting, send a separate `POST /api/sessions/:id/messages` request to the same server with `{"whenBusy":"steer","text":"allow"}` or `{"whenBusy":"steer","text":"deny"}`. The reply goes to the oldest open request in that session. A normal web chat message uses `replace` and cancels the current step.
+- **Interactive CLI:** While the step is paused, enter `/approve <signature>` or `/deny <signature>` using the exact signature shown. The decision also applies to matching calls in this session. No `/retry` is needed. Ordinary messages wait until the step finishes.
+
+Without an answer, the tool call is blocked after 120 seconds by default (`BARNEY_ELICITATION_MS=120000`). See [approval rules](harness.md).
+
+## Rewind a turn
+
+Wait for the step to finish. Use **Rewind turn** in the portal, `/rewind` in the CLI or `POST /api/sessions/:id/rewind`. The snapshot records the transcript length, notes from this run and a limited set of worktree files at the start of a top-level turn.
+
+**Save important changes elsewhere first.** Rewind overwrites captured files and can delete files missing from the snapshot, including new files you created yourself. It is not a backup. See [snapshot limits and other restore options](tools.md#restore-options).
+
+## What can stop a step
+
+| Check | Effect |
 |---|---|
-| `selfGate` | Constitution blocks |
-| `observeTool` + saturated families | Wanting-without-liking / family budget |
-| `AgentLoop` doom_loop | Identical tool signature repeats → halt + family trip |
-| SessionLock | Single-flight per run (`replace` chat / `reject` → BusyError) |
+| `selfGate` | Blocks actions forbidden by the agent's constitution |
+| `observeTool` | Repeated failures can force the agent to switch tool families |
+| Loop detection | Stops repeated calls with the same tool signature |
+| `SessionLock` | Allows one active step per run. `replace` cancels it; `reject` returns `BusyError` |
 
-## Chat UX
+## Chat controls
 
-| Piece | Behavior |
+| Control | Behaviour |
 |---|---|
-| Live assistant bubble | `run.text_delta` → chat row while busy; commit via `run.transcript_item` |
-| Partial on abort | Double-press Stop; keep streamed text as `assistant` + `meta.partial` |
-| Send while busy | Replace-mode lock — new message cancels the in-flight step |
-| Edit / resubmit | `POST …/messages` `{ replaceFromId }` truncates from that item |
-| Tool cards | `run.tool_*` title / argsPreview / preview / durationMs |
-| Summary cursor | `POST …/compact` or `/compact`; auto at critical pressure; `meta.summary` |
-| Session rewind | `POST …/rewind` or `/rewind`; restores files, transcript, this-run notes |
-| Session sandbox | Off by default. Web **Shift+S** or `/sandbox`; allowlist via `/sandbox-allow` |
-| WS subscribe | `{ type:"subscribe", runId }` filters fan-out; patches via `transcript_item` |
-| Context pressure | ~70%/~~90% → tighter `packSession` before hard budget fail |
-| Tool JSON Schema | Optional params → `type: [t,"null"]` for OpenAI-compat |
+| Streaming reply | `run.text_delta` delivers text as it arrives. `run.transcript_item` records the message |
+| Stop | Click **Stop** twice within one second. Text already received stays in the transcript as `assistant` with `meta.partial` |
+| Edit and resend | `POST …/messages` with `replaceFromId` removes the selected message and everything after it before resubmission |
+| Tool cards | `run.tool_*` events supply `title`, `argsPreview`, `preview` and `durationMs` |
+| Compact context | `POST …/compact` or `/compact` creates a summary with `meta.summary`. Compaction also runs automatically when context is nearly full |
+| Sandbox | Off by default. Toggle for this session with <kbd>Shift</kbd>+<kbd>S</kbd> in the portal or `/sandbox` in the CLI. Check [network restrictions](constrain.md) before using `/sandbox-allow <host>` |
+| WebSocket subscription | `{"type":"subscribe","runId":"…"}` limits events to one run |
+| Context budget | At about 70% and 90% usage, `packSession` reduces context to avoid exceeding the limit |
+| Tool JSON Schema | Optional parameters use `type: [t,"null"]` |
 
-## Session harness
+## Session behaviour
 
-| Piece | Behavior |
+| Feature | Behaviour |
 |---|---|
-| Overflow retry | context overflow → compact + one retry |
-| Tool offload | long tool stdout → `.barney/tool-out/*` + `full_output_path` |
-| Steer / followUp | `whenBusy: steer\|followUp` queues mid-run / after settle; steer requires active run; empty/cap rejected |
-| Approval / elicitation | High-risk tools pause via ElicitationGate; `/approve` `/deny`; steer while paused answers |
-| World-state compact | Compact stores structured continuation state for the next turn |
-| Risk review | Extra reopen gate after SPI on secret/destructive/unverified signals |
-| Parallel tools | read-safe tools run concurrently in one step |
-| Truncated tools | `finish_reason=length` → fail tool calls, ask re-issue |
-| Structured compact | Goal/Progress/Decisions + read/modified file lists |
-| AGENTS.md | auto-ingest from worktree into act system |
-| MCP exposure | `direct` / `deferred` / `hidden` + `tool_search` |
-| Codemode | `codemode` tool — short JS calling allowlisted reads |
-| Session tree | `POST …/fork`, `…/branches`, switch — alternate paths |
+| Context overflow | Compact the context and retry once |
+| Long tool output | Store stdout in `.barney/tool-out/` and return its location in `full_output_path` |
+| Message queue | During an active step, `whenBusy: "steer"` supplies input or answers a pending question. `whenBusy: "followUp"` queues a message for after the step |
+| Compaction | Save structured state for the next step: goal, progress, decisions and lists of files read or modified |
+| Risk review | After SPI checks, reopen the task if the result may expose a secret, cause damage or lack verification |
+| Parallel tools | Run independent, read-only calls together |
+| Truncated calls | On `finish_reason=length`, mark the calls as failed and ask the model to issue them again |
+| `AGENTS.md` | Include worktree instructions in the system prompt for the action step |
+| MCP visibility | `direct`, `deferred` or `hidden`. Use `tool_search` to discover deferred tools |
+| Codemode | Run short JavaScript snippets with access to approved read tools by default |
+| Session tree | Create a branch with `POST …/fork`, list branches and switch between them |
 
-## Competence closures (A → C → B)
+Details: [Harness](harness.md).
 
-| Piece | Behavior |
+## Related runtime flags
+
+| Flag | Effect |
 |---|---|
-| Experience recall | Always `experience_recall_ready` + episode `recall_*`; short→full when skill/rule bags present |
-| Task study | `reuse=fresh` + empty recall bags → force deep research before act; `study_write` saves study note + provisional rules for next recall |
-| Individuation | `self_appraisal:` Light×Shadow → act/study/fork/park; ledger `self/ledger/*`; plastic prune |
-| Experience pulse | Idle `metrics/experience/*` + psyche `experiencePulse` |
-| SPI verify-before-done | Active verify providers gate pass inside persist (reopen on fail) |
-| Stall → tactic | Flat progress rotates Prefer / can saturate failed family |
-| Phase models | Optional `BARNEY_FAST_MODEL` for planner/reviewer/embedder |
-| Autonomy agenda | Only PE/backlog gaps; ZPD-3 proof or drop; no inner invent |
+| `BARNEY_FAST_MODEL` | Optional cheaper model for planner, reviewer, embedder |
+| `BARNEY_LSP=1` | Append lightweight `tsc --noEmit` diagnostics as `lsp_diagnostics:` |
+| `BARNEY_HARBOR_TIMEOUT_MS` | Harbor timeout in milliseconds. Default `600000` |
+| `BARNEY_HARBOR_MAX_ATTEMPTS` | Maximum number of Harbor attempts. Default `24` |
+| `BARNEY_SPI_AFFECTS_OUTCOME=1` | A failed SPI `verify` check can set `outcomeOk` to false |
 
-**Later:** models.dev catalog; full SSE MCP transport.
+Prefer SPI `verify` providers for project-specific checks. LSP is not part of the kernel.
 
-## LSP (optional Body)
+## Related guides
 
-`BARNEY_LSP=1` → lightweight `tsc --noEmit` diagnostics appended as `lsp_diagnostics:` into review evidence. Prefer SPI `verify` providers for project-specific checks — LSP is not Core.
-
-## Harbor
-
-- `BARNEY_HARBOR_TIMEOUT_MS` (default `600000`) → `AbortSignal.timeout`
-- `BARNEY_HARBOR_MAX_ATTEMPTS` (default `24`)
-- `BARNEY_SPI_AFFECTS_OUTCOME=1` → SPI verify can clear `outcomeOk`
-
-## Related
-
-`docs/oracle.md` · `docs/spi.md`
+[Oracle](oracle.md) · [SPI](spi.md) · [Constrain](constrain.md) · [Docs](README.md)

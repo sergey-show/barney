@@ -6,6 +6,10 @@
  * Never invent open-world quests.
  */
 
+import { parseExpectationMatrix } from "../context/expectationMatrix.ts";
+import { chooseZpdDepth, type ZpdDepth } from "./zpdDepth.ts";
+import { zpd3HarnessPath, zpd3ProofPath, zpd3RecoveryPath } from "./zpdProof.ts";
+
 export type AgendaStatus = "pending" | "running" | "done" | "dropped";
 
 /** Zone of proximal development: 1=name the fail, 2=checklist, 3=executable fail/pass proof. */
@@ -29,6 +33,7 @@ export type AgendaItem = {
   runId?: string;
   finishedAt?: string;
   zpdLevel?: ZpdLevel;
+  zpdDepth?: ZpdDepth;
 };
 
 export const SELF_RUN_COOLDOWN_MS = 30 * 60_000;
@@ -115,7 +120,8 @@ export function gapsFromFailEpisodes(
 export function proposeAgendaItem(gap: AgendaGap, now = new Date().toISOString()): AgendaItem {
   const level: ZpdLevel = 3;
   const id = `drill-zpd${level}-${gap.failClass}-${now.slice(0, 10)}`;
-  const goal = drillGoalForZpd(gap, level);
+  const zpdDepth = drillDepth(gap);
+  const goal = drillGoalForZpd(gap, level, zpdDepth);
   return {
     id,
     goal,
@@ -124,10 +130,21 @@ export function proposeAgendaItem(gap: AgendaGap, now = new Date().toISOString()
     status: "pending",
     createdAt: now,
     zpdLevel: level,
+    zpdDepth,
   };
 }
 
-export function drillGoalForZpd(gap: AgendaGap, level: ZpdLevel): string {
+function drillDepth(gap: AgendaGap): ZpdDepth {
+  const hint = clip(gap.hint, 200);
+  return chooseZpdDepth({
+    failClass: gap.failClass,
+    goal: `${gap.failClass} ${hint}`,
+    hasOracle: true,
+    hasExpectationsMatrix: parseExpectationMatrix(hint) !== null,
+  });
+}
+
+export function drillGoalForZpd(gap: AgendaGap, level: ZpdLevel, depth = drillDepth(gap)): string {
   const hint = clip(gap.hint, 200);
   if (level === 1) {
     return [
@@ -148,26 +165,27 @@ export function drillGoalForZpd(gap: AgendaGap, level: ZpdLevel): string {
       `No kernel edits. No invented URLs.`,
     ].join(" ");
   }
-  if (/^soft[-_]/i.test(gap.failClass)) {
-    const harness = `soft-zpd-${gap.failClass.replace(/[^a-zA-Z0-9_-]+/g, "-")}.json`;
+  const recovery = zpd3RecoveryPath(gap.failClass);
+  if (depth === "soft") {
+    const harness = zpd3HarnessPath(gap.failClass);
     return [
       `Autonomy drill (ZPD-3 soft) for \`${gap.failClass}\`.`,
-      `1) Write \`recovery-${gap.failClass}.md\` (## What failed / ## What to do instead / ## Checklist).`,
+      `1) Write \`${recovery}\` (## What failed / ## What to do instead / ## Checklist).`,
       `2) Write \`${harness}\` with JSON fields failArtifact, passArtifact, expectations (requiredEntities, forbiddenPatterns, constraints.minTokens).`,
       `   failArtifact must violate the matrix; passArtifact must satisfy it.`,
-      `3) Keep recovery note text in the session; kernel oracle will emit \`ZPD_PROOF fail=1\` / \`ZPD_PROOF pass=1\`.`,
+      `3) The kernel reads both files and verifies the pair with the oracle.`,
       `Hint: ${hint}`,
       `Done only if oracle fail→pass is proven. Do not edit the kernel.`,
     ].join(" ");
   }
-  const proof = `proof-${gap.failClass.replace(/[^a-zA-Z0-9_-]+/g, "-")}.py`;
+  const proof = zpd3ProofPath(gap.failClass);
   return [
     `Autonomy drill (ZPD-3) for \`${gap.failClass}\`.`,
-    `1) Write \`recovery-${gap.failClass}.md\` (## What failed / ## What to do instead / ## Checklist).`,
+    `1) Write \`${recovery}\` (## What failed / ## What to do instead / ## Checklist).`,
     `2) Write executable \`${proof}\` (Python, no network) with two phases:`,
     `   - FAIL: reproduce the old/wrong path for this failClass; print exactly \`ZPD_PROOF fail=1\` when that path errors.`,
     `   - PASS: apply the instead-path from recovery; print exactly \`ZPD_PROOF pass=1\` when it succeeds.`,
-    `3) Run the script with the shell tool and keep both marker lines in the tool output.`,
+    `3) Call the shell tool with exactly \`python3 ${proof}\`. Exit 0 with both lines on stdout in that order.`,
     `Hint: ${hint}`,
     `Done only if both markers appear. Do not edit the kernel.`,
   ].join(" ");

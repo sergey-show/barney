@@ -73,6 +73,16 @@ test("interval re-arms after fire", () => {
   expect(Date.parse(next[0]!.fireAt!)).toBe(Date.parse("2026-01-01T00:00:00.000Z") + WAKE_MIN_EVERY_MS);
 });
 
+test("a log match deferred while busy survives log rotation and history pruning", () => {
+  const matched: WakeItem = {
+    ...base, kind: "process_log", processId: "proc_1", logMatch: "ready", matchedAt: base.createdAt,
+  };
+  const history = Array.from({ length: 85 }, (_, i) => ({ ...base, id: `old_${i}`, status: "fired" as const }));
+  const stored = parseWakes(formatWakes([matched, ...history]));
+  expect(stored).toHaveLength(80);
+  expect(dueWakes(stored, Date.now(), new Map(), new Map())).toEqual([matched]);
+});
+
 test("guards reject too-soon schedules", () => {
   expect(validateAfterMs(1000)).toContain(String(WAKE_MIN_AFTER_MS));
   expect(validateEveryMs(1000)).toContain(String(WAKE_MIN_EVERY_MS));

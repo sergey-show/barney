@@ -1,63 +1,81 @@
-# Tools
+# Kernel tool protocol
 
 **English** · [Русский](tools.ru.md)
 
-Tools are the kernel’s protocol. The model does not invent them: the code offers a fixed set, runs the call, and **observes** the result before the next step.
+The kernel offers the model a set of tools, dispatches calls and records the results before the next step. The model cannot register a new tool by inventing a name. Plugins and MCP extend the built-in set.
 
-Plugins and MCP add capability **around** this set. They do not replace it.
+## Tool families on a full turn
 
-## Families
-
-On a full turn the agent has these groups:
-
-| Family | Tools | Use for |
+| Family | Tools | Use |
 |---|---|---|
-| Files | `fs_list`, `fs_stat`, `fs_read`, `fs_write`, `fs_edit`, `fs_append`, `fs_mkdir`, `fs_search`, `grep`, `glob`, `code_map`, `fs_remove`, `fs_restore` | Worktree files. Prefer these over shell for edits. `code_map` queries the identifier index. |
-| Shell | `shell` | One command in the worktree, up to 120s. |
-| Process | `process_spawn`, `process_list`, `process_logs`, `process_kill` | Long-running builds and servers. |
-| Wake | `wake_when_process`, `wake_at`, `wake_list`, `wake_cancel` | Defer the turn: process exit/log or wall clock. See [Wake](wake.md). |
+| Files | `fs_list`, `fs_stat`, `fs_read`, `fs_write`, `fs_edit`, `fs_append`, `fs_mkdir`, `fs_search`, `grep`, `glob`, `code_map`, `patch`, `fs_remove`, `fs_restore` | Worktree files. Prefer these over `shell` for edits. `code_map` queries the identifier index. |
+| Shell | `shell` | One command in the worktree, up to 120 s. |
+| Process | `process_spawn`, `process_list`, `process_logs`, `process_kill` | Long builds and servers. |
+| Wake | `wake_when_process`, `wake_at`, `wake_list`, `wake_cancel` | Resume later on process exit, log match, or clock. [Wake](wake.md). |
 | Search | `web_search` | Public web. Then open sources in the browser. |
-| Browser | `browser_open`, `browser_read`, `browser_screenshot`, `browser_show`, `browser_click`, `browser_fill`, `browser_press`, `browser_scroll` | Headless page. `browser_show` only if the operator asked to see it. |
-| Plugins | `plugin_list`, `plugin_read`, `plugin_write`, `plugin_open` | Body skills and UI. See [Plugins](plugins.md). |
-| MCP | `mcp_list`, `mcp_write`, `mcp_start`, `mcp_call`, `mcp_stop` | Local MCP servers. See [MCP](mcp.md). |
+| Browser | `browser_open`, `browser_read`, `browser_screenshot`, `browser_show`, `browser_click`, `browser_fill`, `browser_press`, `browser_scroll` | Headless page. Call `browser_show` only when the operator asked to see the page. |
+| Plugins | `plugin_list`, `plugin_read`, `plugin_write`, `plugin_open` | Skills and user interfaces. [Plugins](plugins.md). |
+| MCP | `mcp_list`, `mcp_write`, `mcp_start`, `mcp_call`, `mcp_stop`, `tool_search` | Local MCP servers. `tool_search` reveals deferred MCP tools. [MCP](mcp.md). |
+| SPI | `provider_list`, `provider_read`, `provider_write`, `provider_exam`, `provider_verify`, `diagnose` | Extension providers and type checks. [SPI](spi.md). |
 | Memory | `memory_search`, `memory_write`, `memory_read`, `board_read`, `board_write` | Shared notes and the session board. |
-| Team | `plan_set`, `agent_list`, `agent_spawn`, `agent_delegate` | Specialists. Nested children cannot spawn further. |
-| Self | `self_status`, `self_log`, `self_commit`, `self_rollback` | Git of `~/.barney`, not the kernel. |
+| Team | `plan_set`, `agent_list`, `agent_spawn`, `agent_delegate` | Plan work and delegate tasks to specialists. Child agents cannot start other agents. |
+| Self | `self_status`, `self_log`, `self_commit`, `self_rollback` | Manage the Git repository in `~/.barney`, not the kernel. |
+| Codemode | `codemode` | Run short JavaScript snippets. The default profile allows only selected read tools. |
 
-Aliases `skill_*` still work for the plugin tools.
+Aliases `skill_*` still map to the plugin tools.
 
-Delegated specialists get the same set **except** `agent_spawn`, `agent_delegate`, `plan_set`, and `self_rollback`.
+A delegated specialist gets the same set except `agent_spawn`, `agent_delegate`, `plan_set`, and `self_rollback`.
 
-## Worktree and outside paths
+## Browser requirements
 
-`fs_*` and `shell` run in the session worktree (the operator’s project, or a folder under `~/.barney/worktrees`).
+The `browser_*` tools load Playwright on demand and launch headless Chromium. When running from source, run `bun install` in the repository root, then `bunx playwright install chromium`.
 
-A path outside the worktree is denied until the operator grants a prefix:
+The standalone binary does not bundle Playwright or Chromium. `scripts/build-bin.ts` marks `playwright`, `playwright-core` and `chromium-bidi` as external. Installing Chromium alone is not enough: the running program must also be able to load Playwright. If you see `browser unavailable`, use the source setup above.
+
+## Worktree boundary and outside grants
+
+The session worktree is the operator's project or a directory under `~/.barney/worktrees`. File tools resolve paths relative to it. `shell` starts there, but the working directory does not isolate a process. The [OS sandbox](constrain.md) is off by default.
+
+File tools require a path prefix grant for access outside the worktree:
 
 - Web: **Allow**
 - CLI: `/allow /path/prefix`
 - Evals: `BARNEY_AUTO_APPROVE_OUTSIDE=1`
 
-Kernel sources (`src/`, `DriveSolve.ts`, `Kernel.ts`) cannot be rewritten. That block is physical, not a prompt hint.
+`selfGate` blocks writes to protected kernel paths under `src/` and checks shell commands for attempts to modify them.
 
-## Secrets and observation
+## Secret files and masking
 
-Secret files (`.env`, `*.pem`, `id_rsa`, credential JSON) are **denied** until the operator grants the path (`/allow-secret` or web Allow secret). After a grant, values in tool output still become `DETECTED_SECRET_<KIND>_<HASH>`. Use the **full token** in `fs_edit` / `sed`. A grep for the letters `DETECTED_SECRET` will miss live secrets on disk.
+Secret files stay denied until the operator grants the path. Examples:
 
-Shadow / experience recall redacts live keys and `DETECTED_SECRET_*` before prompt injection (`shadowIsolation.ts`). Notes tagged `secret` are excluded from cross-task Shadow recall.
+- `.env`
+- `*.pem`
+- `id_rsa`
+- `credentials.json`
 
-Shell Constrain: [constrain.md](constrain.md).
+Grant access with `/allow-secret <path>` in the CLI or `POST /api/sessions/:id/secrets` with `{"path":".env"}`. The grant does not disable masking. Tool output replaces detected secrets with `DETECTED_SECRET_<KIND>_<HASH>`. Use the full token in `fs_edit` or `sed`. Searching for `DETECTED_SECRET` alone will not match the actual values on disk.
 
-The same exact failed call is blocked. A tool family that fails twice is saturated: change family, do not hammer the same tool.
+Shadow recall redacts keys and `DETECTED_SECRET_*` before adding text to the prompt. It excludes notes tagged `secret` when retrieving information from other tasks.
 
-`fs_restore` brings back the last good session version of a file after a bad write.
+## Restore options
 
-Session rewind (`/rewind`, web **Rewind turn**) restores the worktree, transcript, and this-run notes to the snapshot taken at the start of the last turn. That is separate from `fs_restore` and from `self_rollback` of `~/.barney`.
+**Save important changes separately before using `/rewind`.** It can overwrite your edits and delete new files, even if the agent did not create them. The snapshot is not a backup.
 
-`plan_set` freezes the checklist. Done requires evidence for each item. Operator `/thaw-plan` unlocks a rewrite.
+At the start of each top-level turn, Barney tries to replace `.barney/rewind/<runId>/snapshot.json`. The snapshot contains the run ID, capture time, transcript length, notes for this run and selected file contents. It does not store a copy of the full transcript.
 
-## Short turns
+- **File limits:** Up to 2,500 readable files of at most 200,000 bytes each. The scan skips `.git`, `node_modules`, `dist`, `.barney` and files containing a NUL byte. It decodes the rest as UTF-8. The scan does not exclude `.env` by name, so protect the snapshot as you would the original files.
+- **Turn rewind:** When the session is idle, `/rewind` or **Rewind turn** in the portal applies the latest available snapshot. Barney rescans the worktree with the same limits and tries to delete every file found in this scan but missing from the snapshot. It then rewrites the saved files, restores this run's notes and truncates the transcript to the saved length.
+- **One file:** `fs_restore` uses an in-memory checkpoint for that path in the current run. It prefers the last recorded successful write and falls back to the recorded pre-edit contents. A successful write does not mean the file passed validation.
+- **Barney's own files:** `self_rollback` resets the Git repository in `~/.barney` to a selected commit. It discards uncommitted changes to tracked files there. It does not rewind the project, kernel or session database.
 
-Greetings and “who are you” can skip tools. Anything that needs a file, shell, browser, plugin, or a world fact goes through the full loop: plan → tool → observe → review.
+## Repeated calls and completion
+
+The system blocks exact repeats of failed calls. After two failures in a tool family, the agent must switch families.
+
+`plan_set` locks the checklist. Marking the task `done` requires evidence for each item. Use `/thaw-plan` in the CLI to allow changes.
+
+## Short turns and the full loop
+
+Greetings and questions such as “Who are you?” can skip tools. Tasks that need files, shell commands, a browser, plugins or external facts use the full loop: plan, call a tool, inspect the result and review it.
 
 Index: [Docs](README.md).

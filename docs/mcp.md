@@ -1,18 +1,20 @@
-# MCP
+# Local MCP servers in the body
 
 **English** · [Русский](mcp.ru.md)
 
-MCP here is a **local stdio server in the body**, not a hosted connector and not a settings cloud.
+Connect a server:
 
-Barney speaks MCP protocol `2024-11-05` over stdio: `initialize` → `tools/list` → `tools/call`. Servers do not autostart on boot. A process lives until `mcp_stop` or until Barney exits.
+1. Choose a kebab-case name (`github-docs`, `context7`).
+2. Create `~/.barney/plugins/<name>/` with `plugin.json` and `mcp.json`, or ask Barney to configure the server.
+3. In a session, use `mcp_start` to start the server and `mcp_call` to invoke a tool.
 
-Prefer a [plugin](plugins.md) if a skill or UI is enough. MCP is for an external process the kernel does not ship.
+Barney communicates with local servers over `stdio` using MCP `2024-11-05`: `initialize`, `tools/list`, `tools/call`. Servers do not start automatically. Use `mcp_stop` to stop a server. Starting the same name again replaces the previous process. If a skill or panel is enough, use a [plugin](plugins.md).
 
-## Recipe
+## Recipe files
 
 Saved as a plugin:
 
-```
+```text
 ~/.barney/plugins/<name>/
   plugin.json
   mcp.json
@@ -30,52 +32,51 @@ Saved as a plugin:
 }
 ```
 
-`command` + `args` are spawned in the **session worktree**. Process env is a small allowlist (`PATH`, `HOME`, locale, temp) plus `env` from this file. Cloud keys from the Barney process are **not** forwarded unless you put them in `env`.
+Barney runs `command` with `args` in the session worktree. The server inherits only `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `TMPDIR`, `TEMP` and `TMP`, plus values set in `env`. It does not automatically inherit Barney's cloud credentials.
 
-Also discovered:
+The catalog finds:
 
-- Claude-style `.mcp.json` / `mcpServers` inside a plugin bundle
+- `.mcp.json` / `mcpServers` inside a plugin bundle
 - legacy `~/.barney/mcp/<name>/mcp.json`
 
-The Web plugin list shows an **MCP** badge. There is no separate “Add MCP server” form.
+Such plugins carry an **MCP** badge in the web list. There is no separate add-server form.
 
-## Operator
+## MCP tools
 
-Drop the folder above, or ask Barney to connect it. In a session the agent can `mcp_start` and `mcp_call`.
-
-Name is kebab-case (`github-docs`, `context7`).
-
-## Agent
-
-Barney can attach MCP **itself** on a full turn:
-
-| Tool | What it does |
+| Tool | Action |
 |---|---|
 | `mcp_list` | Recipes on disk and which servers are running |
 | `mcp_write` | Save `~/.barney/plugins/<name>/mcp.json` |
-| `mcp_start` | Spawn the process, handshake, list tools |
+| `mcp_start` | Start the process, initialize the connection and list tools |
 | `mcp_call` | Call a tool on a running server |
-| `mcp_stop` | Kill the process; the recipe stays on disk |
+| `mcp_stop` | Stop the process without deleting the recipe |
+| `tool_search` | Reveal deferred MCP tools by name or description |
 
-Typical loop:
+## What `mcp_write` checks
 
-1. `mcp_list` / `plugin_list` — reuse a recipe if it already exists (**kernel-required** before write).
-2. `web_search` / `browser_open` — official package/docs (**kernel-required** for a *new* recipe).
-3. `mcp_write` — only with evidence; invent without list/search is `BLOCKED by Self`.
-4. `mcp_start` — read the tool list from the server.
-5. `mcp_call` with `server`, `tool`, and JSON `arguments`.
-6. `mcp_stop` when done.
+`DriveSolve.dispatchTool` rebuilds two flags from the current run's transcript. `gateCapabilityWrite` in `capabilityDiscover.ts` checks them before the agent writes a recipe:
 
-Code gate: `capabilityDiscover.ts` / `DriveSolve.dispatchTool`. Prompt line is advisory; the block is physical.
+- `listedBody` is required for both creation and updates. Any of `mcp_list`, `plugin_list`, `skill_list` or `provider_list` counts.
+- `researched` is also required for a new recipe. If `mcp.get(name)` already finds a server configuration, `listedBody` alone is sufficient. A plugin with the same name but no MCP configuration does not count as an existing recipe.
 
-After `mcp_write`, the MCP is pinned on the instance (`kind: mcp`) and body git records `become: mcp <name>`.
+`web_search`, `browser_open`, `browser_navigate` or `mcp_call` to `context7`, `doc`, `docs` or `documentation` (case-insensitive) count as research. The transcript parser also recognizes `research` entries and markers such as `DeepResearch`, `research brief` and `Opened dump`.
 
-If a turn is stuck, do **not** invent an MCP from the miss. Change tool family and still deliver the result. A new MCP is a body decision, not a workaround.
+Missing flags produce `BLOCKED by Self`. The check does not enforce the order of listing and research, verify that a source is official or validate the package against the results.
+
+## Recommended workflow
+
+1. Call `mcp_list` or `plugin_list` and reuse an existing recipe if possible.
+2. Before writing, check the package name, command and arguments against the official documentation.
+3. Use `mcp_write` to save the recipe. The tool splits the `args` string on whitespace. To specify `env` or arguments containing spaces, edit `mcp.json` directly.
+4. Call `mcp_start` and read the tool list from the server.
+5. Call `mcp_call` with `server`, `tool`, and JSON `arguments`.
+6. Call `mcp_stop` when done.
+
+After `mcp_write`, Barney records the server on the instance (`kind: mcp`) and uses `become: mcp <name>` as the Git commit message.
 
 ## Limits
 
-- Timeout per MCP request: 20s.
-- Nested specialists may start and call MCP, but should not grow the kernel.
-- New `mcp_write` goes through the capability gate (list + search). Updating an existing recipe needs list only.
+- Timeout per MCP request: 20 s.
+- Nested specialists can start servers and call their tools.
 
 Index: [Docs](README.md) · [Plugins](plugins.md) · [Tools](tools.md).

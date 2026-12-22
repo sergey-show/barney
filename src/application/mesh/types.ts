@@ -44,6 +44,8 @@ export type MeshBid = {
   evidenceRefs: string[];
   frozenCount: number;
   mode: BidMode;
+  /** The bidder explicitly accepts an unattended turn from this herald. */
+  remote?: boolean;
   at: string;
 };
 
@@ -71,7 +73,10 @@ export type MeshQuest = {
   openedAt: string;
   biddingUntil: string;
   electedAt?: string;
+  claimId?: string;
   commit?: { meshId: string; text: string; at: string };
+  /** Return offers are for the herald, separate from incoming arena offers. */
+  graftBack?: { hashes: string[]; receivedAt?: string };
   closedAt?: string;
   abortReason?: string;
 };
@@ -123,11 +128,20 @@ export type CommonsEntry = {
 
 export type MeshRole = "none" | "herald" | "executor" | "advisor" | "solo";
 
+export type MeshAssignment = {
+  questId: string;
+  goal: string;
+  claimId: string;
+  deadline: number;
+};
+
 export type MeshSolveView = {
   enabled: boolean;
   role: MeshRole;
   questId?: string;
   executorMeshId?: string | null;
+  claimId?: string;
+  awaitRemote?: boolean;
   digest: string;
   commons: string;
 };

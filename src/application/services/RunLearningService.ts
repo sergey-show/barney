@@ -184,6 +184,15 @@ export class RunLearningService {
       const note = await this.memory.get(skillBodyKey(ref.name));
       if (note) byName.set(ref.name, parseSkillBody(note.body, ref.name));
     }
+    // Returned procedures are data, not installed plugins. Keep them available
+    // for a local exam without granting them a SkillsLock entry on import.
+    for (const note of await this.memory.search("body/skill/", 80)) {
+      if (!note.key.startsWith("body/skill/") || note.sourceAgentId !== agent.id.value) continue;
+      const name = note.key.slice("body/skill/".length);
+      if (byName.has(name)) continue;
+      const rec = parseSkillBody(note.body, name);
+      if (rec.bornFromMode === "graft" && rec.name === name && rec.procedure?.length) byName.set(name, rec);
+    }
     return [...byName.values()];
   }
 

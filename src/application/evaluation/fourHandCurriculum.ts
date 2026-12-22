@@ -4,8 +4,8 @@
  * Causal claim for experience:
  *   transfer_success_lift = pass(kernel-test) − pass(kernel-fresh)
  *
- * Hard cases underspecify house conventions on the test arm so fresh must
- * invent tokens/canon; train wrote them into body/memory only.
+ * Hard cases omit conventions from the test prompt. The trained home may
+ * also receive a prepared skill after verified training.
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -53,6 +53,8 @@ export type ArmResult = {
 
 export type FourHandCaseResult = {
   caseId: string;
+  /** The harness finished seeding a prepared skill. Absent in older reports. */
+  skillSeeded?: boolean;
   arms: ArmResult[];
   transferSuccessLift: number;
   kernelLift: number;
@@ -66,7 +68,7 @@ export type ExperienceMetrics = {
   falseSkillRate: number;
 };
 
-/** House tokens — taught in train goals only; never written into test fixtures. */
+/** AWS and GitHub appear in training; the prepared skill also supplies Slack. */
 export const HOUSE_REDACT = {
   aws: "<barney-redact-aws>",
   github: "<barney-redact-github>",

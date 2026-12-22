@@ -63,7 +63,7 @@ test("admitGraft lifts hardcoded paths into binding slots", () => {
   expect(d.admit).toBe(true);
   if (d.admit) {
     expect(d.bindingHits).toContain("abs_path");
-    expect(d.record.procedure).toBeUndefined(); // procedure not carried on record — Kernel writes it
+    expect(d.record.procedure).toEqual(["shell cat <binding>", "fs_write <binding>"]);
   }
 });
 

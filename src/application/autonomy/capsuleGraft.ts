@@ -67,9 +67,9 @@ export function admitGraft(input: {
   const { capsule, targetTaskClass } = input;
 
   // 1. Name + klass must be non-empty and sane.
-  const name = (capsule.name ?? "").trim();
-  const klass = (capsule.klass ?? "").trim();
-  if (!name || name.length > 128) {
+  const name = typeof capsule.name === "string" ? capsule.name.trim() : "";
+  const klass = typeof capsule.klass === "string" ? capsule.klass.trim() : "";
+  if (!name || name.length > 128 || /[/\\\x00-\x1f]/.test(name) || name === "." || name === "..") {
     return { admit: false, reason: "graft · invalid name" };
   }
   if (!klass) {
@@ -77,6 +77,9 @@ export function admitGraft(input: {
   }
 
   // 2. Structure check on the procedure.
+  if (!Array.isArray(capsule.procedure) || capsule.procedure.some((step) => typeof step !== "string")) {
+    return { admit: false, reason: "graft · invalid procedure" };
+  }
   const structure = qualifyProcedureStructure(capsule.procedure);
   if (!structure.ok) {
     return { admit: false, reason: `graft · ${structure.reason}` };
@@ -114,6 +117,7 @@ export function admitGraft(input: {
     strength: 0.2, // start low; ZPD-3 proof + recall will raise it
     bornFromClass: klass,
     bornFromMode: "graft",
+    procedure: lifted.procedure,
     updatedAt: now,
     lastUsedAt: now,
     env: capsule.sourceEnv, // carry env metadata so ZPD-3 proof can check compat

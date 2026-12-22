@@ -221,6 +221,8 @@ export function createLivePrinter(runId: () => string | undefined): { onEvent: (
 
   const onEvent = (type: string, payload: Record<string, unknown>) => {
     if (payload.runId && payload.runId !== runId()) return;
+    // After a question, start a fresh work pane below the operator's reply.
+    if (type === "run.approval_needed") started = false;
     if (type === "run.thinking_delta" || type === "run.text_delta") {
       const raw = String(payload.delta ?? "");
       if (!raw) return;

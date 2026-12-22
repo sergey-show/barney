@@ -1,4 +1,4 @@
-import type { MeshSolveView } from "../mesh/types.ts";
+import type { MeshAssignment, MeshSolveView } from "../mesh/types.ts";
 import { buildActSystem, turnLawFromConstitution, workspaceLines } from "../context/actPrompt.ts";
 import { cycleStrategy, familyKey, familySaturated, frustrationScore, stopAfterFail, wantingWithoutLiking, type HaltReason } from "../context/controlLoop.ts";
 import {
@@ -270,6 +270,7 @@ import {
 import { decideForceArtifact, decideForceArtifactPostReview, forceArtifactNudge } from "../autonomy/forceArtifact.ts";
 import { StaleTracker, staleProgressNudge } from "../autonomy/idleWatchdog.ts";
 import { doneGate } from "../autonomy/doneGate.ts";
+import type { DrillProof } from "../autonomy/DrillProof.ts";
 import {
   annotateProcedureDeopt,
   planStepLocalDeopt,
@@ -317,6 +318,7 @@ const MAX_TOOL_ROUNDS = DEFAULT_AGENT_LOOP.maxSteps;
 /** Idle watchdog: steps without artifact-evidence progress before re-prompt. */
 const STALE_WINDOW_STEPS = 4;
 const WRITE_TOOLS = FILE_TOOLS.filter((tool) => tool.name === "fs_write" || tool.name === "fs_list");
+const MESH_TOOLS = new Set(["fs_list", "fs_stat", "fs_read", "fs_write", "fs_edit", "fs_append", "fs_mkdir", "shell"]);
 
 type PsycheState = {
   samost: Samost;
@@ -337,6 +339,7 @@ export class DriveSolve {
   readonly mailbox = new AgentMailboxBus();
   private readonly sessionAllows = new Map<string, Set<string>>();
   private readonly sessionDenies = new Map<string, Set<string>>();
+  private readonly remoteTurns = new WeakSet<Run>();
   private readonly worldStates = new Map<string, WorldState>();
   private readonly workspaceWatchers = new Map<string, WorkspaceDeltaSteer>();
   private readonly agentRoles = new Map<string, string>();
@@ -379,7 +382,10 @@ export class DriveSolve {
     private readonly toolRegistry: ToolRegistry = createDefaultToolRegistry(),
     private readonly mesh?: {
       prepare: (goal: string, agentId: string, taskClass: string) => Promise<MeshSolveView>;
+      assigned: (job: MeshAssignment, goal: string) => MeshSolveView;
+      waitForRemote: (view: MeshSolveView, goal: string, signal?: AbortSignal) => Promise<string | null>;
       ingestOffers: (questId: string, agentId: string, taskClass: string) => Promise<string>;
+      finishVerified: (view: MeshSolveView, goal: string, text: string, reused: string[]) => void | Promise<void>;
       publishAdmitted?: (kind: "failure_rule" | "skill_meta", title: string, body: string) => void;
     },
     private readonly diagnosePort?: DiagnosePort,
@@ -678,12 +684,26 @@ export class DriveSolve {
     }
   }
 
-  async execute(input: { runId: string; message: string; signal?: AbortSignal; depth?: number; forceFull?: boolean }): Promise<Run> {
+  async execute(input: {
+    runId: string;
+    message: string;
+    signal?: AbortSignal;
+    depth?: number;
+    forceFull?: boolean;
+    drill?: DrillProof;
+    meshAssignment?: MeshAssignment;
+  }): Promise<Run> {
     const run = await this.runs.get(input.runId);
     if (!run) throw new Error(`run not found: ${input.runId}`);
     const agent = await this.agents.get(run.agentId);
     if (!agent) throw new Error("agent missing for run");
     const depth = input.depth ?? 0;
+    if (input.meshAssignment) {
+      if (depth || !this.mesh || input.drill || isDesignGoal(run.goal) || run.worktreePath !== run.sessionPath) {
+        throw new Error("mesh · invalid remote session");
+      }
+      this.remoteTurns.add(run);
+    }
 
     const throwIfAborted = () => {
       if (input.signal?.aborted) throw new DomainError("aborted", "step interrupted");
@@ -697,20 +717,42 @@ export class DriveSolve {
     if (isDesignGoal(run.goal) && depth === 0) {
       return this.sealDesign(run, agent, input.message);
     }
-    if (depth === 0 && this.mesh) {
-      const view = await this.mesh.prepare(run.goal, agent.id.value, agent.taskClass);
+    let meshTurn: MeshSolveView | undefined;
+    if (depth === 0 && this.mesh && !input.drill) {
+      const view = input.meshAssignment
+        ? this.mesh.assigned(input.meshAssignment, run.goal)
+        : await this.mesh.prepare(run.goal, agent.id.value, agent.taskClass);
       if (view.enabled) {
         run.append("system", `mesh_role: ${view.role}${view.questId ? ` · quest=${view.questId}` : ""}`);
-        if (view.role === "advisor") {
-          const text = `Mesh advisor on quest ${view.questId}: executor ${view.executorMeshId ?? "?"} holds the act. Hints go to the arena; this node does not execute.`;
-          run.append("assistant", text);
-          this.events.publish(run.park("mesh advisor"));
+        if (view.awaitRemote) {
+          await this.runs.save(run);
+          const reply = await this.mesh.waitForRemote(view, run.goal, input.signal);
+          throwIfAborted();
+          if (reply) {
+            const item = run.append("assistant", `Mesh · ${view.executorMeshId} · ${view.questId}\n${reply}`);
+            this.events.publish([event("run.transcript_item", { runId: input.runId, item })]);
+          } else {
+            run.append("assistant", `Mesh ${view.questId}: no verified result from ${view.executorMeshId}.`);
+            this.events.publish(run.park("mesh remote turn failed"));
+          }
           await this.runs.save(run);
           return run;
         }
+        if (view.questId && view.role !== "executor" && view.role !== "solo") {
+          const role = view.role === "advisor" ? "advisor" : "observer";
+          run.append("assistant", `Mesh ${role} on quest ${view.questId}: executor ${view.executorMeshId ?? "pending"}. This node does not execute.`);
+          this.events.publish(run.park(`mesh ${role}`));
+          await this.runs.save(run);
+          return run;
+        }
+        if (view.questId) meshTurn = view;
         if (view.role === "executor" && view.questId) {
-          const graftLine = await this.mesh.ingestOffers(view.questId, agent.id.value, agent.taskClass);
-          if (graftLine) run.append("system", graftLine);
+          try {
+            const graftLine = await this.mesh.ingestOffers(view.questId, agent.id.value, agent.taskClass);
+            if (graftLine) run.append("system", graftLine);
+          } catch {
+            run.append("system", "mesh_graft: could not import offers");
+          }
         }
         if (view.digest) run.append("system", view.digest);
         if (view.commons) run.append("system", view.commons);
@@ -787,7 +829,7 @@ export class DriveSolve {
           run.append("system", study.line);
         }
       }
-      if (!input.forceFull && routed.short) {
+      if (!input.forceFull && !input.drill && routed.short) {
         const short = await this.executeShort(run, agent, input.message, recall, throwIfAborted, input.signal);
         if (short !== "full") return short;
       }
@@ -1122,7 +1164,7 @@ export class DriveSolve {
     throwIfAborted();
     act = this.sealAct(run, await this.verifyAgainstEvidence(run, act, input.signal), input.message);
     throwIfAborted();
-    this.commitAct(run, act);
+    this.commitAct(run, act, input.drill);
     await this.maybeAppendLspEvidence(run);
     await this.maybeAppendDiagnoseEvidence(run);
 
@@ -1162,7 +1204,7 @@ export class DriveSolve {
             { role: "assistant", content: act.text },
             { role: "user", content: `Research notes:\n${note}\nContinue solving. Do not repeat the previous plan.` },
           ], input.signal, depth, failedCalls, psyche, familyFails, lessonTrail), input.signal), input.message);
-          this.commitAct(run, second);
+          this.commitAct(run, second, input.drill);
           throwIfAborted();
           const review2Raw = await this.completeRole(run, "reviewer", [
             { role: "system", content: reviewPrompt[0].content },
@@ -1191,7 +1233,7 @@ export class DriveSolve {
           { role: "assistant", content: act.text },
           { role: "user", content: RECOVERY_NUDGE },
         ], input.signal, depth, failedCalls, psyche, familyFails, lessonTrail), input.signal), input.message);
-        this.commitAct(run, retry);
+        this.commitAct(run, retry, input.drill);
         throwIfAborted();
         const retryReviewRaw = await this.completeRole(run, "reviewer", [
           { role: "system", content: reviewPrompt[0].content },
@@ -1240,6 +1282,7 @@ export class DriveSolve {
     if (run.status === "ready" && review.verdict !== "pass") {
       const persisted = await this.persistUntilDone({
         run,
+        drill: input.drill,
         actMessages,
         act,
         review,
@@ -1324,6 +1367,7 @@ export class DriveSolve {
         }
         const persisted = await this.persistUntilDone({
           run,
+          drill: input.drill,
           actMessages,
           act,
           review,
@@ -1394,10 +1438,7 @@ export class DriveSolve {
     }
 
     const corrected = review.operatorCorrected === true;
-    const klass = failureClass({
-      kind: review.failureKind,
-      aborted: false,
-    });
+    const reviewClass = failureClass({ kind: review.failureKind });
     const maxFamilyFails = Math.max(0, ...familyFails.values());
     const gHash = goalHash(run.goal);
     const reuse = classifyReuse({
@@ -1406,24 +1447,13 @@ export class DriveSolve {
       currentClass: run.taskClass,
       recalledFromClasses: recalledMeta.map((r) => r.sourceClass),
     });
-    const priorRule = recentMemories.find((note) =>
-      note.key === learnedModeKey(klass, run.taskClass)
-      || note.key.startsWith(`rule/${run.taskClass}/`)
-      || (klass !== "general" && note.key.includes(`/mode/${klass}/`)),
-    );
-    const priorConfidence = priorRule
-      ? parseConfidenceFromNote(priorRule)
-      : undefined;
-    const priorVersion = priorRule
-      ? Number(priorRule.body.match(/\(v(\d+),/)?.[1] ?? 1) || 1
-      : undefined;
     const toolEvidence = artifactEvidence(run);
     // Final soft re-ground (artifact may have changed in persist).
     if (softExpectations) {
       const grounded = groundWithOracle({
         oracle: this.oracle,
         goal: run.goal,
-        failClass: klass,
+        failClass: reviewClass,
         explicit: softExpectations,
         transcript: run.transcript,
         fallbackArtifact: act.text,
@@ -1445,6 +1475,18 @@ export class DriveSolve {
       corrected,
       oracle: oracleVerdict,
     });
+    if (this.spiAffectsOutcome && spiOk === false) {
+      outcomeOk = false;
+      run.append("system", "spi_verify: affects_outcome=1 · outcomeOk cleared");
+    }
+    if (input.drill) {
+      throwIfAborted();
+      outcomeOk = outcomeOk && review.verdict === "pass" && !review.needsUser;
+    }
+    if (input.drill && !input.drill.verify(run, outcomeOk)) {
+      outcomeOk = false;
+      review = { ...review, verdict: "fail", achieved: false, missing: "ZPD-3 proof failed" };
+    }
     const recallSignal = finalizeRecallSignal({
       bags: experienceBags,
       actText: act.text,
@@ -1453,10 +1495,27 @@ export class DriveSolve {
       outcomeOk,
     });
     run.append("system", recallSignal.line);
-    if (this.spiAffectsOutcome && spiOk === false) {
-      outcomeOk = false;
-      run.append("system", "spi_verify: affects_outcome=1 · outcomeOk cleared");
-    }
+    const recovered = Boolean(
+      lessonTrail.failedFamily
+      && lessonTrail.recoveredBy
+      && lessonTrail.recoveredBy !== lessonTrail.failedFamily,
+    );
+    // A passing retry normally has no failure kind. Learn the miss it resolved,
+    // without treating a past miss as a structural failure of the final result.
+    const klass = outcomeOk && review.verdict === "pass" && recovered
+      ? failKlass.last || reviewClass
+      : reviewClass;
+    const priorRule = recentMemories.find((note) =>
+      note.key === learnedModeKey(klass, run.taskClass)
+      || note.key.startsWith(`rule/${run.taskClass}/`)
+      || (klass !== "general" && note.key.includes(`/mode/${klass}/`)),
+    );
+    const priorConfidence = priorRule
+      ? parseConfidenceFromNote(priorRule)
+      : undefined;
+    const priorVersion = priorRule
+      ? Number(priorRule.body.match(/\(v(\d+),/)?.[1] ?? 1) || 1
+      : undefined;
     const learned = lessonRule({
       taskClass: run.taskClass,
       goal: run.goal,
@@ -1577,11 +1636,6 @@ export class DriveSolve {
     });
     const calib = scoreCalibration(predicted, outcomeOk);
     run.append("system", formatCalibrationLine(calib));
-    const recovered = Boolean(
-      lessonTrail.failedFamily
-      && lessonTrail.recoveredBy
-      && lessonTrail.recoveredBy !== lessonTrail.failedFamily,
-    );
     const structuralFail = STRUCTURAL_FAIL_CLASSES.has(String(review.failureKind ?? ""));
     const hasConcreteDirective = Boolean(
       learned.body && /do not|don't|prefer|instead|first|avoid/i.test(learned.body),
@@ -1723,12 +1777,16 @@ export class DriveSolve {
       }
     }
     const mayPin = ablation.learnBody && writeDecision.kind !== "episode_only" && soft.admit;
-    if (mayPin && this.mesh && (writeDecision.kind === "failure_rule" || writeDecision.kind === "skill_candidate")) {
-      this.mesh.publishAdmitted?.(
-        writeDecision.kind === "failure_rule" ? "failure_rule" : "skill_meta",
-        learned.key,
-        learned.body,
-      );
+    if (mayPin && this.mesh && !input.drill && (writeDecision.kind === "failure_rule" || writeDecision.kind === "skill_candidate")) {
+      try {
+        this.mesh.publishAdmitted?.(
+          writeDecision.kind === "failure_rule" ? "failure_rule" : "skill_meta",
+          learned.key,
+          learned.body,
+        );
+      } catch {
+        run.append("system", "mesh_commons: publication failed");
+      }
     }
     const nextStats = recordStrategyOutcome(
       classStats,
@@ -1972,6 +2030,20 @@ export class DriveSolve {
     }
 
     await this.runs.save(run);
+    // Only the full turn reaches this point, after all rechecks and local persistence.
+    if (this.mesh && meshTurn && outcomeOk && review.verdict === "pass" && !review.needsUser
+      && spiOk !== false && !input.signal?.aborted && act.text.trim()) {
+      try {
+        // recallUsed is a turn-level signal. Do not export every recalled skill
+        // when only one of them is named in the actual work.
+        const mentioned = new Set(`${planText}\n${act.text}\n${toolEvidence}`.toLowerCase().match(/[\w-]+(?:\.[\w-]+)*/g));
+        const reused = skillOutcomes.reused.filter((name) => mentioned.has(name.toLowerCase()));
+        await this.mesh.finishVerified(meshTurn, run.goal, redactSecrets(act.text), reused);
+      } catch (err) {
+        // A timeout, lost ownership or unavailable bus cannot undo the saved result.
+        console.error("mesh finish", meshTurn.questId, err);
+      }
+    }
     return run;
     } catch (err) {
       if (isAbort(err)) {
@@ -2017,7 +2089,7 @@ export class DriveSolve {
   ): Promise<ChatResult> {
     const started = Date.now();
     const ws = this.workspaceFor(run.worktreePath, run.id.value);
-    const tools = this.toolRegistry.specsFor(depth);
+    const tools = this.toolRegistry.specsFor(depth).filter((tool) => !this.remoteTurns.has(run) || MESH_TOOLS.has(tool.name));
     const userText = [...messages].reverse().find((message) => message.role === "user")?.content ?? "";
     const convo = [...messages];
     let last: ChatResult = { text: "", tokens: 0, usd: 0 };
@@ -2129,7 +2201,7 @@ export class DriveSolve {
             restorePaths: pathsWithRestore(run.id.value),
             secretSanitize: sanitizeGoal,
           };
-          if (isFsMutate(call.name)) {
+          if (isFsMutate(call.name) && (!this.remoteTurns.has(run) || MESH_TOOLS.has(call.name))) {
             await snapshotBeforeMutate(run.id.value, ws, String(call.arguments?.path ?? ""));
           }
           const preview = applyToolObserve(call, "", failedCalls, familyFails, observeBase);
@@ -2444,8 +2516,9 @@ export class DriveSolve {
     await this.learning.touchSkillBodies(run, agent, recs, input);
   }
 
-  private commitAct(run: Run, act: ChatResult): void {
+  private commitAct(run: Run, act: ChatResult, drill?: DrillProof): void {
     this.events.publish(run.finishAct(act.text, act.tokens, act.usd, replyMetaFrom(act)));
+    drill?.validateFiles(run);
   }
 
   /** Verify-before-done: SPI providers must pass before accept, else reopen persist. */
@@ -2481,6 +2554,7 @@ export class DriveSolve {
 
   private async persistUntilDone(input: {
     run: Run;
+    drill?: DrillProof;
     actMessages: ChatMessage[];
     act: ChatResult;
     review: Review;
@@ -2683,7 +2757,7 @@ export class DriveSolve {
         await this.actWithTools(input.run, [...input.actMessages, ...trail], input.signal, input.depth, input.failedCalls, input.psyche, input.familyFails, input.lessonTrail),
         input.signal,
       ), input.latest);
-      this.commitAct(input.run, next);
+      this.commitAct(input.run, next, input.drill);
       trail.push({ role: "assistant", content: next.text });
       if (trail.length > 8) trail.splice(0, trail.length - 8);
       act = next;
@@ -2742,6 +2816,13 @@ export class DriveSolve {
     signal?: AbortSignal,
     depth = 0,
   ): Promise<string> {
+    const remote = this.remoteTurns.has(run);
+    if (remote && !MESH_TOOLS.has(call.name)) return "BLOCKED: tool unavailable for remote Mesh turns";
+    const remoteShell = remote && call.name === "shell";
+    if (remoteShell) {
+      const policy = this.sessionSandbox?.(run.id.value);
+      if (!policy?.enabled || policy.egress.length) return "BLOCKED: remote shell requires an offline sandbox";
+    }
     const agent = await this.agents.get(run.agentId);
     const gate = selfGateTool({
       toolName: call.name,
@@ -2773,19 +2854,21 @@ export class DriveSolve {
       trustedPrefixes.push(approvalSignature(call.name, call.arguments));
     }
     const approval = decideApproval({
-      mode: approvalMode,
+      mode: remoteShell ? "on_request" : approvalMode,
       toolName: call.name,
       args: call.arguments,
-      trustedPrefixes,
-      sessionAllows: this.sessionAllows.get(this.hitlSessionId(run.id.value)) ?? this.sessionAllows.get(run.id.value),
+      trustedPrefixes: remoteShell ? [] : trustedPrefixes,
+      sessionAllows: remoteShell ? [] : this.sessionAllows.get(this.hitlSessionId(run.id.value)) ?? this.sessionAllows.get(run.id.value),
       sessionDenies: this.sessionDenies.get(this.hitlSessionId(run.id.value)) ?? this.sessionDenies.get(run.id.value),
     });
     if (approval.decision === "deny") {
       return `BLOCKED by approval: ${approval.reason} (${approval.signature})`;
     }
+    // A three-word prefix is not enough to approve a command from another home.
+    if (remoteShell) approval.signature = `shell:${cmd.trim()}`;
     const hitlId = this.hitlSessionId(run.id.value);
     if (approval.decision === "ask" && (depth === 0 || this.childParents.has(run.id.value))) {
-      if (/^(1|true|yes)$/i.test(String(process.env.BARNEY_AUTO_APPROVE_TOOLS ?? ""))) {
+      if (!remoteShell && /^(1|true|yes)$/i.test(String(process.env.BARNEY_AUTO_APPROVE_TOOLS ?? ""))) {
         await this.approveTool({
           runId: hitlId,
           signature: approval.signature,
@@ -2802,7 +2885,7 @@ export class DriveSolve {
           meta: {
             signature: approval.signature,
             tool: call.name,
-            command: cmd.slice(0, 200),
+            command: remoteShell ? cmd : cmd.slice(0, 200),
           },
         });
         this.events.publish([event("run.approval_needed", {
@@ -2817,11 +2900,18 @@ export class DriveSolve {
           `approval_needed: ${approval.signature} · /approve ${approval.signature} or /deny ${approval.signature}`,
         );
         const timeoutMs = Number(process.env.BARNEY_ELICITATION_MS ?? 120_000);
+        const cancel = () => this.elicitation.cancel(elic.id);
+        signal?.addEventListener("abort", cancel, { once: true });
+        if (signal?.aborted) cancel();
         const waited = await this.elicitation.wait(elic.id, timeoutMs);
+        signal?.removeEventListener("abort", cancel);
         if (waited.status !== "answered") {
           return `BLOCKED by approval: elicitation ${waited.status} (${approval.signature})`;
         }
-        const answer = (waited.record.answer ?? "").toLowerCase();
+        const answer = (waited.record.answer ?? "").trim().toLowerCase();
+        if (remoteShell && !["allow", "yes", "y", "ok", "approve", `allow ${approval.signature.toLowerCase()}`].includes(answer)) {
+          return `BLOCKED by approval: operator did not approve this command (${approval.signature})`;
+        }
         if (/\bdeny|reject|no\b/.test(answer)) {
           this.denyTool(hitlId, approval.signature);
           return `BLOCKED by approval: operator denied (${approval.signature})`;
@@ -2831,13 +2921,15 @@ export class DriveSolve {
             return `BLOCKED by approval: unclear answer (${approval.signature})`;
           }
         }
-        await this.approveTool({
-          runId: hitlId,
-          signature: approval.signature,
-          command: cmd || undefined,
-          amend: /\bamend|remember|always\b/.test(answer),
-          agentId: run.agentId,
-        });
+        if (!remoteShell) {
+          await this.approveTool({
+            runId: hitlId,
+            signature: approval.signature,
+            command: cmd || undefined,
+            amend: /\bamend|remember|always\b/.test(answer),
+            agentId: run.agentId,
+          });
+        }
       }
     }
 
@@ -3033,6 +3125,7 @@ export class DriveSolve {
   }
 
   private async collectResearch(run: Run, query: string, signal?: AbortSignal): Promise<string> {
+    if (this.remoteTurns.has(run)) return "External research is disabled for remote Mesh turns.";
     await this.noteThinking(run, `Deep research: ${clipText(query, 160)}`);
     const brief = await runDeepResearch({
       query,

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   judgeSoftZpd3,
   judgeZpd3Proof,
+  isProofCommand,
   ZPD_FAIL_MARK,
   ZPD_PASS_MARK,
   zpd3ProofPath,
@@ -46,37 +47,34 @@ test("ZPD-3 soft drill uses harness JSON not proof.py", () => {
   expect(goal).not.toMatch(/\.py/);
 });
 
-test("judgeZpd3Proof requires script and both markers", () => {
-  const fail = judgeZpd3Proof({
-    failClass: "secret-leak",
-    evidence: "wrote recovery-secret-leak.md only",
-    goal: "ZPD-3",
-  });
-  expect(fail.ok).toBe(false);
-  expect(fail.reason).toMatch(/missing executable proof/);
+test("only a direct invocation of the assigned script counts", () => {
+  expect(isProofCommand("python3 ./proof-test.py", "test")).toBe(true);
+  for (const cmd of ["python3 proof-other.py", "cat proof-test.py", "python3 proof-test.py || echo ok",
+    "python3 proof-test.py 2>&1", "echo python3 proof-test.py", "python3 proof-test.py\ntrue"]) {
+    expect(isProofCommand(cmd, "test")).toBe(false);
+  }
+});
 
-  const half = judgeZpd3Proof({
-    failClass: "secret-leak",
-    evidence: `
-fs_write path=proof-secret-leak.py
-fs_write path=recovery-secret-leak.md
-shell: ${ZPD_FAIL_MARK}
-`,
-  });
-  expect(half.ok).toBe(false);
-  expect(half.passShown).toBe(false);
+test("full proof needs unchanged local files, exit zero and exact ordered stdout lines", () => {
+  const script = "print('test')";
+  const stdout = `${ZPD_FAIL_MARK}\r\n${ZPD_PASS_MARK}\r\n`;
+  const execution = { script, stdout, exitCode: 0 };
+  const input = { failClass: "test", script, recovery: "correct the input", execution };
+  expect(judgeZpd3Proof(input).ok).toBe(true);
+  for (const change of [
+    { script: null }, { script: "changed" }, { recovery: " " }, { execution: undefined },
+    { execution: { ...execution, exitCode: 1 } },
+    ...[ZPD_FAIL_MARK, ZPD_PASS_MARK, `${ZPD_PASS_MARK}\n${ZPD_FAIL_MARK}`, `prefix ${stdout}`,
+      `${ZPD_FAIL_MARK}\n${ZPD_PASS_MARK}0`].map((text) => ({ execution: { ...execution, stdout: text } })),
+  ]) {
+    expect(judgeZpd3Proof({ ...input, ...change }).ok).toBe(false);
+  }
+});
 
-  const ok = judgeZpd3Proof({
-    failClass: "secret-leak",
-    evidence: `
-wrote proof-secret-leak.py
-wrote recovery-secret-leak.md
-console: ${ZPD_FAIL_MARK}
-console: ${ZPD_PASS_MARK}
-`,
-  });
-  expect(ok.ok).toBe(true);
-  expect(ok.reason).toMatch(/fail\+pass/);
+test("adaptive soft drills request the harness the kernel will judge", () => {
+  const item = proposeAgendaItem({ failClass: "report", hint: "sort JSON keys", count: 3, source: "episode" });
+  expect(item.goal).toContain("soft-zpd-report.json");
+  expect(item.goal).not.toContain("proof-report.py");
 });
 
 test("judgeSoftZpd3 uses oracle fail→pass with shared markers", () => {

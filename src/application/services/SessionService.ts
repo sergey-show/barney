@@ -9,6 +9,8 @@ import type {
   RunRepository,
 } from "../ports.ts";
 import type { DriveSolve } from "../usecases/DriveSolve.ts";
+import type { DrillProof } from "../autonomy/DrillProof.ts";
+import type { MeshAssignment } from "../mesh/types.ts";
 import type { StartRun } from "../usecases/StartRun.ts";
 import { BusyError, SessionLock } from "./SessionLock.ts";
 import { SessionTreeStore } from "./SessionTreeStore.ts";
@@ -55,9 +57,14 @@ export class SessionService {
       lockMode?: "replace" | "reject";
       whenBusy?: PromptWhenBusy;
       replaceFromId?: string;
+      drill?: DrillProof;
+      meshAssignment?: MeshAssignment;
+      /** Claim a wake only after acquiring an idle session, before the turn can arm another. */
+      claimWake?: () => Promise<void>;
     },
   ): Promise<Run> {
     await this.ensureBooted();
+    if ((opts?.claimWake || opts?.meshAssignment) && this.lock.isBusy()) throw new BusyError(runId);
     const whenBusy = opts?.whenBusy ?? opts?.lockMode ?? "replace";
     if (whenBusy === "steer" && !this.lock.isRunning(runId)) {
       throw new Error(`steer requires active run: ${runId}`);
@@ -90,11 +97,22 @@ export class SessionService {
       await this.runs.save(run);
     }
     const controller = this.lock.begin(runId, whenBusy === "reject" ? "reject" : "replace");
+    if (opts?.claimWake) {
+      try {
+        await opts.claimWake();
+      } catch (error) {
+        this.lock.end(runId, controller);
+        throw error;
+      }
+    }
     try {
       let done = await this.driveSolve.execute({
         runId,
         message: this.mask(message),
         signal: controller.signal,
+        drill: opts?.drill,
+        meshAssignment: opts?.meshAssignment,
+        forceFull: Boolean(opts?.meshAssignment),
       });
       this.driveSolve.takeLiveReply(runId);
       // Drain follow-ups after settle (one-at-a-time).
@@ -135,6 +153,7 @@ export class SessionService {
         run.append("system", aborted ? "Step interrupted." : `Error: ${detail}`);
       }
       await this.runs.save(run);
+      if (opts?.drill || opts?.meshAssignment) throw error;
       return run;
     } finally {
       this.lock.end(runId, controller);

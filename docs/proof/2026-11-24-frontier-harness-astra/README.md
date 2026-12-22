@@ -1,14 +1,17 @@
-# Frontier live-harness pass@3 (2026-11-24)
+# Live-harness pass@3 on 2026-11-24
 
 - Case: `house-harness-flag` × 3 independent runs
 - Model: `openrouter/openai/gpt-6.2-astra-pro` (OpenRouter)
-- Kernel: B.1–B.5 delivery closures + Darwin sandbox realpath allowlist (`/var` ↔ `/private/var`)
+- Kernel: delivery closures B.1–B.5 and Darwin sandbox realpath allowlist (`/var` and `/private/var`)
+
+Machine summary: [`pass3-summary.json`](./pass3-summary.json).
 
 ## Aggregate
 
 | Metric | Value |
 |---|---|
-| pass@3 | **3/3** |
+| Successful runs (`passes` / `k`) | **3/3** |
+| pass@3 (`pass_at_k`) | **1** |
 | infra-fail | 0 |
 | mean tokens | ≈ 243724 |
 | mean USD | ≈ 0.487 |
@@ -23,14 +26,16 @@
 | run2 | 1 | 1 | 1 | 1/1 | pass · 271k tok · $0.54 · 172s · 55 steps |
 | run3 | 1 | 1 | 1 | 1/1 | pass · 230k tok · $0.46 · 136s · 47 steps |
 
-**Verdict: PASS × 3** (full checklist every run).
+All three runs passed every check on the same task. The `pass_at_k` field records whether at least one of the three attempts succeeded.
 
-## Delivery markers (all runs)
+## Delivery markers on all runs
 
-- force_artifact: 0
-- stale_watchdog: ≥1 each
-- done_gate: 0
+- `force_artifact`: 0
+- `stale_watchdog`: at least 1 on each run
+- `done_gate`: 0
 
-## Note on prior FAIL
+## Prior same-day FAIL
 
-An earlier same-day single run failed only on `junk/build removed` due to seatbelt path mismatch (EPERM after approval). That FAIL is **not** the preprint claim; this pass@3 (post-fix) replaces it. See `pass3-summary.json`.
+An earlier run failed only on `junk/build removed` because of a sandbox path mismatch (`EPERM` after approval). The three runs above took place after the Darwin realpath fix. They exclude the earlier attempt.
+
+[Run the scenario](../../evals.md#live-harness) · [Archived reports](../README.md)

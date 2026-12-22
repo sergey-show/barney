@@ -10,6 +10,7 @@ export function parseSoftZpdHarness(blob: string, failClass: string): SoftZpdHar
   const fenced = blob.match(/```(?:json)?\s*(\{[\s\S]*?"failArtifact"[\s\S]*?\})\s*```/i);
   const fromFence = fenced?.[1];
   const candidates = [
+    blob.trim().startsWith("{") ? blob.trim() : null,
     fromFence,
     extractHarnessObject(blob),
   ].filter(Boolean) as string[];
@@ -26,14 +27,14 @@ export function parseSoftZpdHarness(blob: string, failClass: string): SoftZpdHar
         ?? null;
       if (!expectations) continue;
       const recoveryNote = String(
-        parsed.recoveryNote ?? parsed.recovery_note ?? extractRecovery(blob, failClass) ?? "",
+        parsed.recoveryNote ?? parsed.recovery_note ?? extractRecovery(blob) ?? "",
       ).trim();
       return {
         failClass,
         failArtifact,
         passArtifact,
         expectations,
-        recoveryNote: recoveryNote || `recovery for ${failClass}`,
+        recoveryNote,
       };
     } catch {
       /* try next */
@@ -65,9 +66,6 @@ function extractHarnessObject(blob: string): string | null {
   return null;
 }
 
-function extractRecovery(blob: string, failClass: string): string | null {
-  const name = `recovery-${failClass}`;
-  if (!blob.includes(name) && !/## What failed/i.test(blob)) return null;
-  const section = blob.match(/## What failed[\s\S]{0,800}/i);
-  return section?.[0]?.slice(0, 400) ?? `soft recovery ${failClass}`;
+function extractRecovery(blob: string): string | null {
+  return blob.match(/## What failed\s+([\s\S]{1,400})/i)?.[1]?.trim() || null;
 }

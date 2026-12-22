@@ -1,47 +1,53 @@
-# Constrain (sandbox)
+# Session OS sandbox
 
 **English** · [Русский](constrain.ru.md)
 
-Shell tools stay on the host until this session turns the OS sandbox on.
-When it is on, the sandbox limits blast radius of hallucinated `rm` / writes.
-It is **not** a formal security boundary and not marketed as absolute isolation.
+**The sandbox is off by default.** Without it, `shell` and `process_spawn` run commands directly on the host. Enabling it limits the damage from accidental writes or deletions, but does not fully isolate the session.
 
-## Session control
+The setting and network allowlist belong to one session. Child runs inherit the parent's policy. Environment variables cannot enable or configure the session sandbox.
 
-The sandbox is **off by default**. Turn it on only inside the session:
-
-| Surface | How |
+| Interface | Action |
 |---|---|
-| Web | **Shift+S**, or the sandbox chip on the composer |
-| CLI | `/sandbox` toggles; `/sandbox on` / `/sandbox off` |
-| HTTP | `POST /api/sessions/:id/sandbox` `{ "enabled": true }` |
+| Portal | Click the sandbox button next to the message field or press <kbd>Shift</kbd>+<kbd>S</kbd> when the focus is outside text fields |
+| CLI | Toggle with `/sandbox` or set the state with `/sandbox on` and `/sandbox off` |
+| HTTP | Send `POST /api/sessions/:id/sandbox` with `{"enabled":true}`. Check the policy with `GET /api/sessions/:id/sandbox` |
 
-Allowlist hosts live on the same session (`/sandbox-allow host`, web **Allow host**, `POST` `{ "egressAdd": "example.com" }`). Process env does not enable or configure the sandbox.
+## Network access
 
-Child runs inherit the parent session policy.
+With the sandbox enabled and the allowlist empty, outbound IP connections are blocked by default. **On Linux, adding even one entry gives commands access to the host network, not just that host.**
 
-SPI verify scripts stay under the OS wrapper even when the session sandbox is off.
+- **Linux:** `bwrap` uses `--unshare-net` only when the list is empty. It cannot filter individual destinations.
+- **macOS:** `sandbox-exec` allows connections to the listed IPv4 addresses and the IPv4 addresses resolved from hostnames, on any port. If no addresses resolve, outbound IP remains blocked. Unix sockets stay available.
 
-## When the sandbox is on
+To add a host or IP to the session allowlist:
+
+- CLI: `/sandbox-allow <host>`
+- Portal: with the sandbox enabled, enter the host and click **Allow host**
+- HTTP: `POST /api/sessions/:id/sandbox` with `{"egressAdd":"example.com"}`
+
+Adding an entry does not enable the sandbox. Turning it off does not clear the list.
+
+## File and process restrictions
 
 | Platform | Tool | Policy |
 |---|---|---|
-| macOS | `sandbox-exec` | Deny default; allow exec/fork; file write only under session `cwd`; outbound IP denied unless the session allowlist pins hosts; unix sockets stay open |
-| Linux | `bwrap` | `--ro-bind / /`, writable bind of `cwd`, `--tmpfs /tmp`, `--unshare-pid/ipc/uts`, `--unshare-net` unless the session allowlist is non-empty, `--cap-drop ALL`, `--chdir cwd` |
-| Other / missing tool | fail-closed | Command does not run. Turn the session sandbox off (Shift+S / `/sandbox off`) or install `sandbox-exec` / `bwrap` |
+| macOS | `sandbox-exec` | Deny by default. Allow file reads, `exec` and `fork`. Limit file writes to the working directory (`cwd`) and its descendants. |
+| Linux | `bwrap` | Mount `/` read-only and `cwd` writable. Provide a fresh `/tmp`, isolate PID, IPC and UTS namespaces, drop capabilities with `--cap-drop ALL` and start in `cwd` with `--chdir`. |
+
+If the sandbox is enabled and the required OS tool is missing, the command does not run. Install the tool before retrying. Disabling the session sandbox would run commands directly on the host.
 
 Implementation: `src/infrastructure/sandbox/OsSandbox.ts`.
 
-## Network
+## SPI verification
 
-Default while the sandbox is on: **deny** outbound IP. A non-empty session allowlist pins resolved IPs on macOS. Linux allowlist cannot filter hosts inside bubblewrap, so a non-empty allowlist there opens host net.
+SPI `verify` shell scripts use a separate policy, even when the session sandbox is off. `ShellVerifyAdapter` requires the OS sandbox, allows writes in the worktree and denies outbound IP regardless of the session allowlist. Without the required tool, the script does not run.
 
 ## Optional Docker profile
 
-For stronger containment in CI, see [`deploy/docker/sandbox/`](../deploy/docker/sandbox/README.md).
+Extra container boundary in CI: [`deploy/docker/sandbox/`](../deploy/docker/sandbox/README.md).
 
-## Related
+## Related grants
 
-- Outside worktree paths still need operator grant ([Tools](tools.md))
-- Approval ladder + exec amendments ([Harness](harness.md))
-- Shadow recall redacts live secrets before prompt injection ([Experience](experience.md))
+- [Tools](tools.md): file access outside the worktree.
+- [Harness](harness.md): tool approvals and trusted command prefixes.
+- [Experience](experience.md): how Shadow recall masks secrets before adding text to a prompt.

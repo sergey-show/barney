@@ -1,5 +1,5 @@
-# Optional stronger containment for Barney shell tools.
-# Not the default local path — OS sandbox (sandbox-exec / bwrap) remains primary.
+# Optional container boundary for Barney shell tools.
+# Session OS sandbox stays off until Shift+S or /sandbox. See docs/constrain.md.
 #
 # Build:
 #   docker build -t barney-sandbox -f deploy/docker/sandbox/Dockerfile .

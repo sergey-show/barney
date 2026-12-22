@@ -10,7 +10,7 @@
  *   circle.json
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseMeshCard } from "../../application/mesh/presence.ts";
 import type { ArenaMessage, CommonsEntry, MeshCard, MeshQuest } from "../../application/mesh/types.ts";
@@ -33,6 +33,26 @@ export class FolderMeshBus {
 
   listCards(): MeshCard[] {
     return listJson(join(this.root, "presence")).map(parseMeshCard).filter((c): c is MeshCard => Boolean(c));
+  }
+
+  /** Atomic rename alone cannot prevent a stale bid or timeout overwriting a commit.
+   * Hold only for synchronous local file operations, never across a solve or await. */
+  withQuestLock<T>(id: string, update: () => T): T {
+    const lock = join(this.root, "quests", `${safeId(id)}.lock`);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        mkdirSync(lock);
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 40) throw err;
+        Bun.sleepSync(5);
+      }
+    }
+    try {
+      return update();
+    } finally {
+      rmdirSync(lock);
+    }
   }
 
   writeQuest(quest: MeshQuest): void {

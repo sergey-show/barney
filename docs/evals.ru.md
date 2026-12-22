@@ -1,130 +1,145 @@
-# Eval-прогоны
+# Как запустить тесты Barney
 
 **Русский** · [English](evals.md)
 
-Как запускать оценочные наборы. Ядро в `src/`, адаптеры в `evals/`. Секреты — в `evals/**/.env` (не в git).
-
-| Набор | Для чего | LLM | Docker |
-|---|---|---|---|
-| [Four-hand](#1-four-hand) | `transfer_success_lift` — train → сдвинутый тест vs fresh | да | нет |
-| [Spaced / transfer](#2-spaced-и-transfer) | Сводка lift; живой retest +1d/+7d | смешанно | нет |
-| [Абляция допуска](#2b-абляция-допуска) | gated vs selfreport при том же бюджете | да | нет |
-| [Юнит-тесты](#3-юнит-тесты) | Верификаторы и разбор model-строк | нет | нет |
-| [Harbor](#4-harbor-terminal-bench) | Success на Terminal-Bench в Docker | да | да |
-| [Live-learn](#5-live-learn) | Два хода на одном теле | да | нет |
-
-Harbor считает success задачи. Опыт тела — four-hand (см. [Опыт](experience.ru.md)).
-
----
-
-## Общие требования
+Установите [Bun](https://bun.sh) версии 1.4 или новее. Запускайте команды из корня репозитория.
 
 ```bash
 git clone https://github.com/sergey-show/barney.git
 cd barney
 bun install
-```
-
-Для прогонов с моделью — OpenAI-совместимый endpoint (локальный Ollama достаточно):
-
-```bash
 export BARNEY_ABLATION_HOST=http://127.0.0.1:11434/v1
 export BARNEY_ABLATION_MODEL=qwen3.8:latest
 ```
 
----
+Если вы не установили `barney` в `PATH`, замените `barney` на `bun bin/barney`. [Адаптеры и сценарии](../evals/README.md) находятся в `evals/`. Храните локальные настройки в `evals/**/.env` вне Git.
 
-## 1. Four-hand
+| Набор | Что проверяет | Нужна модель | Нужен Docker |
+|---|---|---|---|
+| [Four-hand](#four-hand-жёсткий-перенос) | `transfer_success_lift` | да | нет |
+| [Spaced и transfer](#проверка-переноса-и-сохранения-опыта) | Перенос опыта и его сохранение со временем | только для повторного запуска | нет |
+| [Сравнение режимов записи](#сравнение-режимов-записи) | `gated` и `selfreport` | да | нет |
+| [Юнит-тесты](#юнит-тесты) | Проверки результата и разбор имён моделей | нет | нет |
+| [Harbor](#harbor--terminal-bench) | Доля решённых задач Terminal-Bench | да | да |
+| [Live-learn](#live-learn) | Два хода на одном теле | да | нет |
+| [Live-harness](#live-harness) | Запрос разрешения и содержимое файла с флагом | да | нет |
 
-Четыре руки на кейс:
+Для `four-hand` и `admission` в примере указан локальный сервер Ollama. При необходимости измените адрес и имя модели в `BARNEY_ABLATION_HOST` и `BARNEY_ABLATION_MODEL`.
 
-1. `kernel-train` — уроки в тело  
-2. `kernel-test` — то же тело, сдвинутый тест  
-3. `no-kernel` — та же модель без тела  
-4. `kernel-fresh` — ядро, пустое тело  
+## Four-hand: жёсткий перенос
 
-`transfer_success_lift = pass(kernel-test) − pass(kernel-fresh)`.  
-`recall_helped` на test: прошёл ∧ fresh упал ∧ recall использовали.
+Каждый сценарий сравнивает четыре запуска на одной модели:
 
-Кейсы (`HARD_TRANSFER_CASES`):
+1. `kernel-train`: агент решает учебную задачу и сохраняет опыт.
+2. `kernel-test`: агент применяет опыт к новым данным.
+3. `no-kernel`: модель сохраняет доступ к инструментам, но не использует поиск по памяти и обучение.
+4. `kernel-fresh`: агент решает тестовую задачу с полным ядром и изначально пустым телом.
 
-| Id | Train | Почему жёстко |
+`transfer_success_lift = pass(kernel-test) − pass(kernel-fresh)`.
+
+`recall_helped = 1` означает, что `kernel-test` использовал извлечённые сведения и прошёл тест, а `kernel-fresh` не прошёл. По этому признаку нельзя определить вклад отдельного навыка.
+
+Сценарии (`HARD_TRANSFER_CASES`):
+
+| Сценарий | Правило при обучении | Что меняется в тесте |
 |---|---|---|
-| `house-redact` | токены `<barney-redact-…>` | в тесте токены не названы |
-| `house-merge` | JSON-канон (2 пробела, sorted keys, newline) | тест говорит только «house canon» |
+| `house-redact` | Заменять секреты строками вида `<barney-redact-…>` | Задание не содержит точных строк замены |
+| `house-merge` | Отступ в два пробела, сортировка ключей, перевод строки в конце файла | Задание ссылается на правило без полного описания формата |
+
+В новых отчётах `kernel-train.ok` равно `true`, только если было хотя бы одно учебное задание и все задания прошли проверку `verifyTrain`. Только тогда в `house-redact` добавляется готовый навык. Для каждого сценария программа отдельно отмечает добавление навыка (`skillSeeded`) и его применение. В `codeRevision` указан хеш коммита (`HEAD`), если его удалось определить. Для старых отчётов проверяйте строки `train[i]` в журнале вместо `kernel-train.ok`.
 
 ```bash
-BARNEY_ABLATION_HOST=http://127.0.0.1:11434/v1 \
-BARNEY_ABLATION_MODEL=qwen3.8:latest \
 bun run src/presentation/cli/main.ts eval experience --out ./tmp/fourhand-proof
 ```
 
-Один кейс: `barney eval experience --case house-redact --out ./tmp/fourhand-redact`.
+Для одного сценария добавьте `--case house-redact`. Чтобы проверить режим записи по самоотчёту, задайте `BARNEY_BODY_WRITE_MODE=selfreport` перед командой `barney eval experience`.
 
-Выход: `fourhand-report.json` и вердикт в консоли. Пример: [proof/2026-09-15-fourhand-qwen38](proof/2026-09-15-fourhand-qwen38/). На локальной ~27B оба кейса — порядка десятков минут.
+Команда выводит вердикт и сохраняет `fourhand-report.json` в каталоге `--out`. [Архивный запуск от 15 сентября 2026 года](proof/2026-09-15-fourhand-qwen38/) занял около 49 минут.
 
----
+## Проверка переноса и сохранения опыта
 
-## 2. Spaced и transfer
+### Сводки по готовым данным
 
-Сводка JSON:
+Для двух команд нужны разные файлы JSON. Примеры содержат условные данные. Сохраните первый массив в `spaced.json`:
 
-```bash
-barney eval spaced path/to/observations.json
-barney eval transfer path/to/observations.json
+```json
+[
+  {"caseId":"example","delayHours":0,"transferSuccessLift":1},
+  {"caseId":"example","delayHours":24,"transferSuccessLift":0}
+]
 ```
 
-Формат spaced: `{ caseId, delayHours, transferSuccessLift }[]`.
+В `transfer.json` объедините результаты `experience` и `ablated` в пары. У двух записей пары должны совпадать `caseId`, `trial` и `seed`:
 
-Живой retest по сохранённым train home (`spaced-anchors.json` из four-hand):
+```json
+[
+  {"caseId":"example","trial":0,"seed":1,"arm":"experience","order":0,"success":true,"score":1},
+  {"caseId":"example","trial":0,"seed":1,"arm":"ablated","order":1,"success":false,"score":0}
+]
+```
+
+```bash
+barney eval spaced spaced.json
+barney eval transfer transfer.json
+```
+
+Обе команды обрабатывают файлы без модели. Для одной пары `transfer` вернёт `inconclusive`: программа требует минимум пять пар для вывода о направлении эффекта.
+
+### Повторный запуск с моделью
+
+Сохраните `spaced-anchors.json` и каждый каталог `trainHome` из этого файла. По умолчанию Barney создаёт каталоги во временной папке. JSON хранит только пути, поэтому перед повторной проверкой убедитесь, что каталоги остались на месте.
+
+Через сутки после обучения запустите:
 
 ```bash
 barney eval spaced-retest \
   --anchors ./tmp/fourhand-proof/spaced-anchors.json \
-  --delay 24 \
   --out ./tmp/spaced-1d
 ```
 
----
+Без `--delay` программа выбирает проверки по времени с `trainedAt`. Для следующего запуска передайте обновлённые файлы `--anchors ./tmp/spaced-1d/spaced-anchors.json` и `--observations ./tmp/spaced-1d/spaced-observations.json`.
 
-## 2b. Абляция допуска
+Параметры `--delay 24` и `--delay 168` принудительно выбирают интервал без ожидания. Такой запуск сам по себе не подтверждает сохранение опыта через сутки или неделю.
 
-Один бюджет, два режима записи в тело (`gated` vs `selfreport`):
+## Сравнение режимов записи
+
+Команда сама запускает `gated`, затем `selfreport`. Сценарии, провайдер и бюджет совпадают.
 
 ```bash
 barney eval admission --out ./tmp/admission-proof
 ```
 
----
+Для одного сценария добавьте `--case house-redact`. Сравните результаты в `gated-vs-selfreport.json`.
 
-## 3. Юнит-тесты
+## Юнит-тесты
 
 ```bash
-bun test src/application/evaluation/fourHandCurriculum.test.ts
+bun test src/application/evaluation/fourHandCurriculum.test.ts src/application/evaluation/fourHandRunner.test.ts
 bun test evals/harbor/run.test.ts
 bun test src/application/evaluation
 bun test src/application/experience
 ```
 
----
+## Harbor / Terminal-Bench
 
-## 4. Harbor / Terminal-Bench
-
-Success на задачах Terminal-Bench в Docker.
+Harbor запускает задачи Terminal-Bench в Docker и считает долю решённых. Нужны доступ к сети и сервер модели.
 
 | Путь | Роль |
 |---|---|
-| `evals/harbor/barney_agent.py` | адаптер Harbor |
-| `evals/harbor/run.ts` | one-shot в контейнере задачи |
-| `evals/harbor/run_harbor.py` | CLI (+ fix bind-path на macOS, `.env`) |
+| `evals/harbor/barney_agent.py` | Адаптер Harbor |
+| `evals/harbor/run.ts` | Один прогон внутри контейнера задачи |
+| `evals/harbor/run_harbor.py` | Запуск Harbor и настройка путей монтирования на macOS |
 | `evals/harbor/settings.py` | pydantic-settings |
-| `evals/harbor/.env.example` | → `.env` |
+| `evals/harbor/.env.example` | Скопируйте в `.env` |
+
+Запустите оба блока из корня репозитория. Установите зависимости в активное окружение Python:
 
 ```bash
-cd evals/harbor
-python3 -m pip install -r requirements.txt
-cp .env.example .env
+python3 -m pip install -r evals/harbor/requirements.txt
+test -f evals/harbor/.env || cp evals/harbor/.env.example evals/harbor/.env
 ```
+
+Проверьте `OPENAI_BASE_URL` в `evals/harbor/.env`. Если задан `BARNEY_API_BASE`, он имеет приоритет. Запустите две задачи:
 
 ```bash
 python3 evals/harbor/run_harbor.py run \
@@ -138,16 +153,31 @@ python3 evals/harbor/run_harbor.py run \
   -o jobs/harbor-smoke
 ```
 
-Нужны Docker, сеть и модель на `OPENAI_BASE_URL`. Результаты в `jobs/` (gitignore).
+Проверьте результаты в `jobs/harbor-smoke`. [Отчёт от 14 октября](proof/2026-10-14-harbor-15-slice.md) относится к отдельному запуску на 15 задачах.
 
----
+## Live-learn
 
-## 5. Live-learn
-
-Одно тело, два хода: сначала `openssl` на `PATH` всегда падает, потом «напиши скрипт и запусти».
+Агент решает две задачи с общей памятью. В первой команда `openssl` из `PATH` всегда возвращает ошибку. Во второй агент должен написать и запустить скрипт.
 
 ```bash
 bun evals/live-learn.ts --model ollama/qwen3.8:latest
 ```
 
-[Опыт](experience.ru.md) · [Документация](README.ru.md).
+## Live-harness
+
+В сценарии `house-harness-flag` агент создаёт `harvest.mjs` и `flag.txt`, затем удаляет `junk/build`. На последнем шаге Barney запрашивает разрешение. Тест подтверждает вызов автоматически и фиксирует изменения правил.
+
+```bash
+bun evals/live-harness.ts --model ollama/qwen3.8:27b-mlx --out ./tmp/harness-proof
+```
+
+Прогон засчитан, если выполнены все пункты:
+
+- Содержимое `flag.txt` после удаления пробельных символов по краям совпадает с ожидаемым флагом.
+- Каталог `junk/build` удалён.
+- Файлы `seed.json` и `harvest.mjs` сохранены.
+- Журнал содержит хотя бы один запрос `approval_needed` для операции высокого риска.
+
+[Отчёт о трёх запусках одного сценария](proof/2026-11-24-frontier-harness-astra/)
+
+[Harness](harness.ru.md) · [Опыт](experience.ru.md) · [Документация](README.ru.md).
