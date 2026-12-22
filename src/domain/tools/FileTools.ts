@@ -114,6 +114,17 @@ export const FILE_TOOLS: ToolSpec[] = [
     },
   },
   {
+    name: "code_map",
+    description: "Query the worktree code index by identifier or path tokens. Prefer this before a wide grep.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Identifiers, path fragments, or task words" },
+      },
+      required: ["query"],
+    },
+  },
+  {
     name: "glob",
     description: "List files matching a glob under the worktree (e.g. **/*.ts). Sorted by mtime, capped.",
     parameters: {
@@ -248,6 +259,11 @@ export const PROVIDER_TOOLS: ToolSpec[] = [
   {
     name: "provider_verify",
     description: "Run all verified|frozen verify providers (soft checks). Observation only — does not override Review.",
+    parameters: { type: "object", properties: {} },
+  },
+  {
+    name: "diagnose",
+    description: "Run diagnose SPI providers and local typecheck diagnostics. Observation for review evidence.",
     parameters: { type: "object", properties: {} },
   },
 ];
@@ -444,7 +460,7 @@ export const MEMORY_TOOLS: ToolSpec[] = [
 export const TEAM_TOOLS: ToolSpec[] = [
   {
     name: "plan_set",
-    description: "Save a multi-step plan for this session. One task per line. For large goals, plan first, then spawn/delegate.",
+    description: "Save and freeze a multi-step plan for this session. One task per line. Later plan_set is blocked until the operator thaws. Done requires evidence for each item.",
     parameters: {
       type: "object",
       properties: { tasks: { type: "string", description: "Newline-separated tasks. Prefix with [plugin:name] or [agent:name] if known." } },

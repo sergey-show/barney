@@ -184,6 +184,7 @@ const CLI_HELP = [
   "  /continue            continue interrupted work",
   "  /retry               retry the last request",
   "  /compact             summarize context (summary cursor)",
+  "  /rewind              restore last turn snapshot (files + transcript + this-run notes)",
   "  /fork [title]        fork session branch",
   "  /branches            list session branches",
   "  /branch <id>         switch to a branch",
@@ -200,6 +201,11 @@ const CLI_HELP = [
   "  /status              show task status and workspace",
   "  /self                show Self board, existence, oracle/PE chips",
   "  /allow <path>        grant access outside the workspace",
+  "  /allow-secret <path> grant read of a secret file (.env, keys)",
+  "  /sandbox [on|off]    toggle session OS sandbox (default off)",
+  "  /sandbox-allow <host> add a session egress allowlist host/IP",
+  "  /thaw-plan           unlock a frozen plan_set checklist",
+  "  /children            list delegated child runs",
   "  /approve <sig>       allow a pending tool signature (amend exec policy)",
   "  /deny <sig>          deny a pending tool signature",
   "  /debug               show internal transcript in plain mode",
@@ -208,7 +214,7 @@ const CLI_HELP = [
 ].join("\n");
 
 const TUI_HELP = [
-  "TASKS      /new  /sessions [query]  /open <id>  /continue  /retry  /compact  /close",
+  "TASKS      /new  /sessions [query]  /open <id>  /continue  /retry  /compact  /rewind  /close",
   "KNOWLEDGE  /memory [query]  /note <key>  /agents  /agent <name>",
   "CONTROL    /work  /status  /self  /allow <path>  /approve <sig>  /deny <sig>  /debug  /quit",
   "STOP       Press Ctrl+C while Barney is working.",
@@ -424,6 +430,19 @@ const cli = defineCommand({
         again();
         continue;
       }
+      if (line === "/rewind") {
+        if (!runId) note("session", "No active session.");
+        else {
+          try {
+            current = await sessions.rewind(runId);
+            note("success", "Rewound to the last turn snapshot.");
+          } catch (err) {
+            note("session", err instanceof Error ? err.message : String(err));
+          }
+        }
+        again();
+        continue;
+      }
       if (line === "/compact") {
         if (!runId) note("session", "No active session.");
         else {
@@ -497,6 +516,79 @@ const cli = defineCommand({
         const name = line.slice(5).trim() || undefined;
         const result = await kernel.formFromRun(runId, name);
         note("form", `${result.decision} → ${result.agent.name} v${result.agent.version}`);
+        again();
+        continue;
+      }
+      if (line === "/sandbox" || line.startsWith("/sandbox ")) {
+        if (!runId) { note("session", "none"); again(); continue; }
+        const arg = line.slice("/sandbox".length).trim().toLowerCase();
+        try {
+          const policy = kernel.sandboxFor(runId);
+          const enabled = arg === "on" ? true : arg === "off" ? false : arg === "" ? !policy.enabled : null;
+          if (enabled === null) {
+            note("session", "usage: /sandbox [on|off]");
+          } else {
+            const state = await kernel.setSandbox(runId, { enabled });
+            note("session", state.enabled
+              ? `sandbox on · net=${state.egress.length ? "allowlist" : "deny"}${state.egress.length ? ` · ${state.egress.join(",")}` : ""}`
+              : "sandbox off");
+          }
+        } catch (err) {
+          note("error", String(err));
+        }
+        again();
+        continue;
+      }
+      if (line.startsWith("/sandbox-allow")) {
+        if (!runId) { note("session", "none"); again(); continue; }
+        const host = line.slice("/sandbox-allow".length).trim();
+        if (!host) {
+          note("session", "usage: /sandbox-allow host-or-ip");
+          again();
+          continue;
+        }
+        try {
+          const state = await kernel.setSandbox(runId, { egressAdd: host });
+          note("session", `sandbox allow ${host} · ${state.egress.join(",") || "(empty)"}`);
+        } catch (err) {
+          note("error", String(err));
+        }
+        again();
+        continue;
+      }
+      if (line.startsWith("/allow-secret")) {
+        if (!runId) { note("session", "none"); again(); continue; }
+        const path = line.slice("/allow-secret".length).trim();
+        if (!path) {
+          note("permission", "usage: /allow-secret .env");
+          again();
+          continue;
+        }
+        try {
+          const granted = await kernel.grantSecret(runId, path);
+          note("permission", `secret allowed ${granted}`);
+        } catch (err) {
+          note("error", String(err));
+        }
+        again();
+        continue;
+      }
+      if (line === "/thaw-plan") {
+        if (!runId) { note("session", "none"); again(); continue; }
+        try {
+          note("session", await kernel.thawPlan(runId));
+        } catch (err) {
+          note("error", String(err));
+        }
+        again();
+        continue;
+      }
+      if (line === "/children") {
+        if (!runId) { note("session", "none"); again(); continue; }
+        const rows = kernel.listChildren(runId);
+        note("session", rows.length
+          ? rows.map((row) => `${row.status} ${row.agent} ${row.childRunId.slice(0, 8)} tokens=${row.tokensUsed} diffs=${row.diffs.join(",") || "-"}`).join("\n")
+          : "(no child runs)");
         again();
         continue;
       }
@@ -748,9 +840,39 @@ const providersCmd = defineCommand({
   },
 });
 
+const meshCmd = defineCommand({
+  meta: { name: "mesh", description: "Barney Mesh: peers, election, Commons (BARNEY_MESH_DIR or BARNEY_MESH=1)" },
+  subCommands: {
+    status: defineCommand({
+      meta: { name: "status" },
+      async run() {
+        const state = await getKernel().meshStatus();
+        if (!state.enabled) {
+          printMeta("mesh", "disabled — set BARNEY_MESH_DIR to a shared folder (or BARNEY_MESH=1)");
+          return;
+        }
+        printSection("mesh", [
+          `id ${state.meshId}`,
+          `root ${state.root}`,
+          `quest ${state.quest ? `${state.quest.id} ${state.quest.phase} executor=${state.quest.executor ?? "-"}` : "none"}`,
+          ...state.peers.map((p) => `peer ${p.meshId}  ${p.taskClass}  ${p.domains || "-"}`),
+        ]);
+      },
+    }),
+    trust: defineCommand({
+      meta: { name: "trust", description: "Add a peer mesh_id to the circle" },
+      args: { id: { type: "positional", required: true } },
+      async run({ args }) {
+        await getKernel().meshTrust(String(args.id));
+        printMeta("mesh", `trusted ${args.id}`);
+      },
+    }),
+  },
+});
+
 const main = defineCommand({
   meta: { name: "barney", description: "Self-extending agent kernel" },
-  subCommands: { web, acp, transfer, eval: evalCmd, cli, run, agents: agentsCmd, providers: providersCmd },
+  subCommands: { web, acp, transfer, eval: evalCmd, cli, run, agents: agentsCmd, providers: providersCmd, mesh: meshCmd },
 });
 
 await runMain(main);

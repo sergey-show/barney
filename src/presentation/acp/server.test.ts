@@ -131,6 +131,9 @@ function fakeApplication(
     async compact() {
       return runSnapshot("run-1", []);
     },
+    async rewind() {
+      return runSnapshot("run-1", []);
+    },
     async fork() {
       return runSnapshot("run-1", []);
     },

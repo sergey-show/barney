@@ -30,6 +30,10 @@ export class KernelAgentSessionApplication implements AgentSessionApplication {
     return snapshotRun(await this.kernel.compact(sessionId));
   }
 
+  async rewind(sessionId: string): Promise<RunSnapshot> {
+    return snapshotRun(await this.kernel.rewind(sessionId));
+  }
+
   async fork(sessionId: string, title?: string): Promise<RunSnapshot> {
     return snapshotRun(await this.kernel.forkSession(sessionId, title));
   }

@@ -69,8 +69,26 @@ try {
 }
 if (!escaped) throw new Error("jail failed for absolute path outside the worktree");
 
+{
+  writeFileSync(join(root, ".env"), "TOKEN=secret-value\n");
+  let deniedSecret = false;
+  try {
+    await ws.read(".env");
+  } catch (err) {
+    deniedSecret = err instanceof Error && err.message.includes("secret file denied");
+  }
+  if (!deniedSecret) throw new Error(".env read should be denied without grant");
+}
+
 const sh = await ws.shell("echo hello-barney");
 if (!sh.includes("hello-barney")) throw new Error(`shell: ${sh}`);
+
+const sandboxed = new NodeWorkspace(root, (text) => text, (text) => text, {
+  isAllowed: () => false,
+  sandbox: () => ({ enabled: true, egress: [] }),
+});
+const sandboxedOut = await sandboxed.shell("echo sandbox-on");
+if (!sandboxedOut.includes("sandbox-on")) throw new Error(`sandboxed shell: ${sandboxedOut}`);
 
 let blocked = false;
 try {

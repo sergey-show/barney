@@ -23,7 +23,7 @@ import { askedToReplaceSecrets, isTreeWideSecretProbe } from "../context/secretS
 
 export type DoneGateVerdict =
   | { allow: true }
-  | { allow: false; reason: string; gate: "allowlist" | "sanitize" | "regex_test" };
+  | { allow: false; reason: string; gate: "allowlist" | "sanitize" | "regex_test" | "plan" };
 
 /**
  * Top-level done-gate. Runs only when the reviewer already said pass —
@@ -40,6 +40,8 @@ export function doneGate(input: {
   outsideGrants: Set<string>;
   /** Fail class label, if known (e.g. "soft-regex", "sanitize"). */
   failClass?: string;
+  /** Frozen plan_set checklist. Empty = no plan gate. */
+  planBody?: string;
 }): DoneGateVerdict {
   if (input.reviewVerdict !== "pass") return { allow: true };
 
@@ -52,7 +54,42 @@ export function doneGate(input: {
   const regexTest = gateRegexTestVerify(input.goal, input.evidence, input.failClass);
   if (!regexTest.allow) return regexTest;
 
+  const plan = gatePlanChecklist(input.planBody ?? "", input.evidence);
+  if (!plan.allow) return plan;
+
   return { allow: true };
+}
+
+/**
+ * Frozen plan checklist: each task must leave a trace in evidence
+ * (task text, a distinctive token, or a numbered done line).
+ */
+export function gatePlanChecklist(planBody: string, evidence: string): DoneGateVerdict {
+  const tasks = planBody
+    .split(/\n+/)
+    .map((line) => line.replace(/^\d+[.)]\s*/, "").trim())
+    .filter((line) => line.length > 3 && !/^analysis:/i.test(line));
+  if (!tasks.length) return { allow: true };
+  const hay = evidence.toLowerCase();
+  const missing: string[] = [];
+  for (const task of tasks) {
+    const needle = task.toLowerCase();
+    const tokens = needle.split(/[^a-z0-9_./-]+/).filter((tok) => tok.length >= 4);
+    const hit = hay.includes(needle)
+      || tokens.some((tok) => hay.includes(tok))
+      || new RegExp(`(?:done|ok|complete)[:\\s-]+${escapeRegExp(task.slice(0, 24))}`, "i").test(evidence);
+    if (!hit) missing.push(task);
+  }
+  if (!missing.length) return { allow: true };
+  return {
+    allow: false,
+    gate: "plan",
+    reason: `frozen plan checklist incomplete — missing evidence for: ${missing.slice(0, 4).join("; ")}`,
+  };
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**

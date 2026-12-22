@@ -12,7 +12,7 @@ On a full turn the agent has these groups:
 
 | Family | Tools | Use for |
 |---|---|---|
-| Files | `fs_list`, `fs_stat`, `fs_read`, `fs_write`, `fs_edit`, `fs_append`, `fs_mkdir`, `fs_search`, `fs_remove`, `fs_restore` | Worktree files. Prefer these over shell for edits. |
+| Files | `fs_list`, `fs_stat`, `fs_read`, `fs_write`, `fs_edit`, `fs_append`, `fs_mkdir`, `fs_search`, `grep`, `glob`, `code_map`, `fs_remove`, `fs_restore` | Worktree files. Prefer these over shell for edits. `code_map` queries the identifier index. |
 | Shell | `shell` | One command in the worktree, up to 120s. |
 | Process | `process_spawn`, `process_list`, `process_logs`, `process_kill` | Long-running builds and servers. |
 | Wake | `wake_when_process`, `wake_at`, `wake_list`, `wake_cancel` | Defer the turn: process exit/log or wall clock. See [Wake](wake.md). |
@@ -42,7 +42,7 @@ Kernel sources (`src/`, `DriveSolve.ts`, `Kernel.ts`) cannot be rewritten. That 
 
 ## Secrets and observation
 
-Secrets in tool output become `DETECTED_SECRET_<KIND>_<HASH>`. Use the **full token** in `fs_edit` / `sed`. A grep for the letters `DETECTED_SECRET` will miss live secrets on disk.
+Secret files (`.env`, `*.pem`, `id_rsa`, credential JSON) are **denied** until the operator grants the path (`/allow-secret` or web Allow secret). After a grant, values in tool output still become `DETECTED_SECRET_<KIND>_<HASH>`. Use the **full token** in `fs_edit` / `sed`. A grep for the letters `DETECTED_SECRET` will miss live secrets on disk.
 
 Shadow / experience recall redacts live keys and `DETECTED_SECRET_*` before prompt injection (`shadowIsolation.ts`). Notes tagged `secret` are excluded from cross-task Shadow recall.
 
@@ -51,6 +51,10 @@ Shell Constrain: [constrain.md](constrain.md).
 The same exact failed call is blocked. A tool family that fails twice is saturated: change family, do not hammer the same tool.
 
 `fs_restore` brings back the last good session version of a file after a bad write.
+
+Session rewind (`/rewind`, web **Rewind turn**) restores the worktree, transcript, and this-run notes to the snapshot taken at the start of the last turn. That is separate from `fs_restore` and from `self_rollback` of `~/.barney`.
+
+`plan_set` freezes the checklist. Done requires evidence for each item. Operator `/thaw-plan` unlocks a rewrite.
 
 ## Short turns
 

@@ -50,6 +50,8 @@ import {
   formatDomainSubBodiesHint,
   gapsFromDomainSubBodies,
 } from "../application/autonomy/domainSubBodies.ts";
+import { MeshRuntime, type MeshLocalBody } from "../application/mesh/MeshRuntime.ts";
+import type { MeshSolveView } from "../application/mesh/types.ts";
 import { loadMcpConfig, listRemoteMcpUrls, mcpExposureMap } from "../application/mcp/mcpConfig.ts";
 import { CompositeOracle } from "../infrastructure/oracle/CompositeOracle.ts";
 import type { OraclePort } from "../application/ports.ts";
@@ -157,8 +159,12 @@ import { PlaywrightBrowser } from "../infrastructure/browser/PlaywrightBrowser.t
 import { FsPluginStore, defaultCompatDirs, mcpView } from "../infrastructure/plugins/FsPluginStore.ts";
 import { FsProviderStore } from "../infrastructure/spi/FsProviderStore.ts";
 import { CompositeVerifyPort } from "../application/spi/CompositeVerifyPort.ts";
+import { CompositeDiagnosePort } from "../application/spi/CompositeDiagnosePort.ts";
+import { ChildRunRegistry, mergeAbortSignals, type ChildRunView } from "../application/session/ChildRunRegistry.ts";
+import { thawPlanTags, planIsFrozen } from "../application/autonomy/planFreeze.ts";
 import { McpRuntime } from "../infrastructure/mcp/McpRuntime.ts";
 import { NodeWorkspace } from "../infrastructure/workspace/NodeWorkspace.ts";
+import { createDefaultToolRegistry } from "../application/tools/ToolRegistry.ts";
 import {
   autoApproveOutside,
   pathAllowedByGrants,
@@ -183,6 +189,7 @@ export class Kernel {
   /** Body SPI providers (~/.barney/providers) — not LLM catalog. */
   readonly spiProviders: FsProviderStore;
   readonly verifyPort: CompositeVerifyPort;
+  readonly diagnosePort: CompositeDiagnosePort;
   readonly oracle: OraclePort;
   readonly mcp: McpPort;
   readonly mcpRuntime: McpRuntime;
@@ -200,11 +207,18 @@ export class Kernel {
   private readonly research = new CompositeResearch(new Context7FirstResearch(), new DuckDuckGoSearch());
   /** Session grants for fs_* paths outside the worktree (prefix → allowed). */
   private readonly outsideGrants = new Map<string, Set<string>>();
+  /** Session grants for secret-file reads (.env, keys). */
+  private readonly secretGrants = new Map<string, Set<string>>();
+  /** Live session sandbox policy. Default off; operator toggles in-session. */
+  private readonly sessionSandbox = new Map<string, { enabled: boolean; egress: string[] }>();
+  readonly children: ChildRunRegistry;
   /** Per-agent adversarial-fuzz cooldown state: agentId → (skillName → lastFuzzedMs). */
   private readonly fuzzState = new Map<string, Map<string, number>>();
+  readonly mesh: MeshRuntime;
 
   constructor(home = join(homedir(), ".barney")) {
     this.home = home;
+    this.mesh = new MeshRuntime({ home });
     const db = openStore(join(home, "barney.sqlite"));
     this.events = new InMemoryEventBus();
     this.agents = new SqliteAgentRepository(db);
@@ -230,6 +244,8 @@ export class Kernel {
     this.mcp = mcpView(this.plugins);
     this.mcpRuntime = new McpRuntime();
     this.browser = new PlaywrightBrowser();
+    this.diagnosePort = new CompositeDiagnosePort(this.spiProviders);
+    this.children = new ChildRunRegistry();
     this.homeRepo = new HomeRepo(home);
     const worktrees = new GitWorktree(home);
     this.llm = new RoleRouter(this.providers);
@@ -260,6 +276,16 @@ export class Kernel {
       this.verifyPort,
       this.oracle,
       process.env.BARNEY_SPI_AFFECTS_OUTCOME === "1",
+      createDefaultToolRegistry(),
+      {
+        prepare: (goal, agentId, taskClass) => this.prepareMeshSolve(goal, agentId, taskClass),
+        ingestOffers: (questId, agentId, taskClass) => this.ingestMeshOffers(questId, agentId, taskClass),
+        publishAdmitted: (kind, title, body) => {
+          this.mesh.publishCommons({ kind, admittedLocally: true, title, body });
+        },
+      },
+      this.diagnosePort,
+      (runId) => this.sandboxFor(runId),
     );
     this.sessionService = new SessionService(
       () => this.boot(),
@@ -275,6 +301,12 @@ export class Kernel {
     );
     this.formAgent = new FormAgentFromRun(this.agents, this.runs, this.events);
     this.ensureAgent = new EnsureDefaultAgent(this.agents);
+    if (this.mesh.enabled()) {
+      const timer = setInterval(() => {
+        void this.meshTick();
+      }, 2_000);
+      timer.unref?.();
+    }
   }
 
   async boot(): Promise<Agent> {
@@ -344,6 +376,7 @@ export class Kernel {
 
   async tick(): Promise<string | null> {
     await this.deliverWakes();
+    await this.meshTick();
     if (this.sessionService.isBusy()) return null;
     if (!this.autonomy.tryBeginIdle()) return null;
     const agent = await this.boot();
@@ -809,6 +842,85 @@ export class Kernel {
     return { admit: true, reason: decision.reason };
   }
 
+  async meshStatus(): Promise<{
+    enabled: boolean;
+    meshId: string | null;
+    root: string | null;
+    peers: Array<{ meshId: string; taskClass: string; domains: string }>;
+    quest: { id: string; phase: string; executor: string | null } | null;
+  }> {
+    if (!this.mesh.enabled()) {
+      return { enabled: false, meshId: null, root: null, peers: [], quest: null };
+    }
+    const body = await this.loadMeshBody();
+    this.mesh.heartbeat(body);
+    const quest = this.mesh.activeQuest();
+    return {
+      enabled: true,
+      meshId: this.mesh.meshId(),
+      root: this.mesh.root,
+      peers: this.mesh.peers().map((card) => ({
+        meshId: card.meshId,
+        taskClass: card.taskClass,
+        domains: card.domains.map((d) => `${d.key}:${d.band}:${d.strength}`).join(","),
+      })),
+      quest: quest ? { id: quest.id, phase: quest.phase, executor: quest.executorMeshId } : null,
+    };
+  }
+
+  async meshTrust(peerMeshId: string): Promise<void> {
+    this.mesh.trust(peerMeshId);
+  }
+
+  private async meshTick(): Promise<void> {
+    if (!this.mesh.enabled()) return;
+    try {
+      const body = await this.loadMeshBody();
+      this.mesh.tick(body);
+    } catch (err) {
+      console.error("mesh tick", err);
+    }
+  }
+
+  private async loadMeshBody(): Promise<MeshLocalBody> {
+    const agent = await this.boot();
+    const skillNotes = await this.memories.search("body/skill", 80);
+    const skills = skillNotes
+      .filter((note) => note.key.startsWith("body/skill/"))
+      .map((note) => parseSkillBody(note.body, note.key.replace(/^body\/skill\//, "")));
+    return {
+      agentId: agent.id.value,
+      taskClass: agent.taskClass,
+      skills,
+      skillMd: (name) => {
+        try {
+          return this.skills.readAsset(name, "SKILL.md");
+        } catch {
+          return undefined;
+        }
+      },
+    };
+  }
+
+  private async prepareMeshSolve(goal: string, agentId: string, taskClass: string): Promise<MeshSolveView> {
+    const body = await this.loadMeshBody();
+    return this.mesh.prepare(goal, { ...body, agentId, taskClass });
+  }
+
+  private async ingestMeshOffers(questId: string, agentId: string, taskClass: string): Promise<string> {
+    const pulled = this.mesh.pullOffers(questId, taskClass);
+    const lines: string[] = [];
+    for (const row of pulled) {
+      if (!row.capsule) {
+        lines.push(`mesh_graft reject ${row.hash}: ${row.reason}`);
+        continue;
+      }
+      const result = await this.importCapsule(agentId, row.capsule);
+      lines.push(`mesh_graft ${result.admit ? "quarantine" : "reject"} ${row.capsule.name}: ${result.reason}`);
+    }
+    return lines.join("\n");
+  }
+
   private async runAutonomyDrill(
     agentId: string,
     agendaId: string,
@@ -1113,6 +1225,52 @@ export class Kernel {
     return pathAllowedByGrants(absPath, this.outsideGrants.get(runId) ?? []);
   }
 
+  async grantSecret(runId: string, path: string): Promise<string> {
+    const rel = String(path || "").trim().replaceAll("\\", "/").replace(/^\/+/, "");
+    if (!rel) throw new Error("path required");
+    const grants = this.secretGrants.get(runId) ?? new Set<string>();
+    grants.add(rel);
+    this.secretGrants.set(runId, grants);
+    this.events.publish([event("run.secret_granted", { runId, path: rel })]);
+    const run = await this.runs.get(runId);
+    if (run) {
+      run.append("system", `secret_granted: ${rel}`);
+      await this.runs.save(run);
+    }
+    return rel;
+  }
+
+  secretAllowed(runId: string | undefined, rel: string): boolean {
+    if (!runId) return false;
+    const grants = this.secretGrants.get(runId);
+    if (!grants?.size) return false;
+    const norm = rel.replaceAll("\\", "/");
+    return [...grants].some((prefix) => norm === prefix || norm.endsWith(`/${prefix}`) || norm.startsWith(`${prefix}/`));
+  }
+
+  async thawPlan(runId: string): Promise<string> {
+    const note = await this.memories.get(`plan/${runId}`);
+    if (!note) return "no plan";
+    if (!planIsFrozen(note.tags)) return "plan is not frozen";
+    await this.memories.save(new MemoryNote({
+      key: note.key,
+      title: note.title,
+      body: note.body,
+      tags: thawPlanTags(note.tags),
+      sourceRunId: note.sourceRunId,
+      sourceAgentId: note.sourceAgentId,
+    }));
+    return "plan thawed";
+  }
+
+  listChildren(runId: string): ChildRunView[] {
+    return this.children.list(runId);
+  }
+
+  abortChild(childRunId: string): { ok: boolean } {
+    return { ok: this.children.abort(childRunId) };
+  }
+
   /** Session tool approval (+ optional durable exec-policy amendment). */
   async approveTool(
     runId: string,
@@ -1150,8 +1308,51 @@ export class Kernel {
       root,
       (text, path) => this.mask(text, path),
       (text) => this.reveal(text),
-      { isAllowed: (abs) => this.outsideAllowed(runId, abs) },
+      {
+        isAllowed: (abs) => this.outsideAllowed(runId, abs),
+        secretAllowed: (rel) => this.secretAllowed(runId, rel),
+        sandbox: () => this.sandboxFor(runId),
+      },
     );
+  }
+
+  sandboxFor(runId?: string): { enabled: boolean; egress: string[] } {
+    if (!runId) return { enabled: false, egress: [] };
+    const owner = this.children.parentOf(runId) ?? runId;
+    const cached = this.sessionSandbox.get(owner);
+    if (cached) return { enabled: cached.enabled, egress: [...cached.egress] };
+    const peeked = this.runs.peekSandbox(owner) ?? { enabled: false, egress: [] };
+    this.sessionSandbox.set(owner, peeked);
+    return { enabled: peeked.enabled, egress: [...peeked.egress] };
+  }
+
+  private rememberSandbox(run: Run): void {
+    this.sessionSandbox.set(run.id.value, {
+      enabled: run.sandboxEnabled,
+      egress: [...run.sandboxEgress],
+    });
+  }
+
+  async setSandbox(runId: string, patch: { enabled?: boolean; egressAdd?: string }): Promise<{ enabled: boolean; egress: string[] }> {
+    const owner = this.children.parentOf(runId) ?? runId;
+    const run = await this.runs.get(owner);
+    if (!run) throw new Error(`run not found: ${runId}`);
+    if (typeof patch.enabled === "boolean") run.sandboxEnabled = patch.enabled;
+    if (patch.egressAdd?.trim()) {
+      const host = patch.egressAdd.trim().toLowerCase();
+      if (!run.sandboxEgress.includes(host)) run.sandboxEgress.push(host);
+    }
+    const state = { enabled: run.sandboxEnabled, egress: [...run.sandboxEgress] };
+    this.rememberSandbox(run);
+    run.append(
+      "system",
+      state.enabled
+        ? `sandbox: on · net=${state.egress.length ? "allowlist" : "deny"}${state.egress.length ? ` · ${state.egress.join(",")}` : ""}`
+        : "sandbox: off",
+    );
+    await this.runs.save(run);
+    this.events.publish([event("run.sandbox", { runId: owner, enabled: state.enabled, egress: state.egress })]);
+    return state;
   }
 
   async createRun(goal: string, agentId?: string, repoDir?: string): Promise<Run> {
@@ -1210,7 +1411,12 @@ export class Kernel {
   }
 
   abortStep(runId: string): { ok: boolean } {
+    this.children.abortParent(runId);
     return this.sessionService.cancel(runId);
+  }
+
+  async rewind(runId: string): Promise<Run> {
+    return this.sessionService.rewind(runId);
   }
 
   async formFromRun(runId: string, name?: string) {
@@ -1236,11 +1442,15 @@ export class Kernel {
   }
 
   async listRuns(): Promise<Run[]> {
-    return this.runs.list();
+    const runs = await this.runs.list();
+    for (const run of runs) this.rememberSandbox(run);
+    return runs;
   }
 
   async getRun(id: string): Promise<Run | null> {
-    return this.runs.get(id);
+    const run = await this.runs.get(id);
+    if (run) this.rememberSandbox(run);
+    return run;
   }
 
   async listMemory(query?: string, limit = 60) {
@@ -1448,7 +1658,10 @@ export class Kernel {
   }
 
   readFile(worktreePath: string, rel: string): string {
-    const ws = new NodeWorkspace(worktreePath, (text, path) => this.mask(text, path));
+    const ws = new NodeWorkspace(worktreePath, (text, path) => this.mask(text, path), (text) => text, {
+      isAllowed: () => false,
+      allowSecretFiles: true,
+    });
     const full = ws.resolveSafe(rel);
     const raw = readFileSync(full, "utf8");
     return this.mask(raw, full);
@@ -1598,20 +1811,59 @@ export class Kernel {
     const agents = await this.agents.list();
     const agent = agents.find((item) => item.id.value === input.agent || item.name === input.agent || item.name === slugName(input.agent));
     if (!agent) return `error: agent not found: ${input.agent}. agent_list or agent_spawn first.`;
+    const tokensLeft = Math.max(0, parent.budget.tokenLimit - parent.budget.tokensUsed);
+    const usdLeft = Math.max(0, parent.budget.usdLimit - parent.budget.usdUsed);
+    if (tokensLeft < 500 || usdLeft <= 0) {
+      return "error: parent budget too low to delegate";
+    }
     const child = await this.startRun.execute({
       goal: input.task,
       agentId: agent.id.value,
       worktreePath: parent.worktreePath,
     });
+    const parentSandbox = this.sandboxFor(parent.id.value);
+    child.sandboxEnabled = parentSandbox.enabled;
+    child.sandboxEgress = [...parentSandbox.egress];
     child.append("system", `Delegated from ${parent.id.value} by ${parent.agentId}. Share the worktree. Write findings to memory_write.`);
     await this.runs.save(child);
-    this.events.publish([event("agent.delegated", { parentRunId: parent.id.value, childRunId: child.id.value, agent: agent.name })]);
-    const finished = await this.driveSolve.execute({
-      runId: child.id.value,
-      message: input.task,
-      signal: input.signal,
-      depth: 1,
+    this.rememberSandbox(child);
+    this.driveSolve.bindChildParent(child.id.value, parent.id.value);
+    const childSignal = this.children.start({
+      parentRunId: parent.id.value,
+      childRunId: child.id.value,
+      agent: agent.name,
+      task: input.task,
+      worktree: parent.worktreePath,
+      parentTokensRemaining: tokensLeft,
+      parentUsdRemaining: usdLeft,
     });
+    this.events.publish([event("agent.delegated", { parentRunId: parent.id.value, childRunId: child.id.value, agent: agent.name })]);
+    let finished = child;
+    try {
+      finished = await this.driveSolve.execute({
+        runId: child.id.value,
+        message: input.task,
+        signal: mergeAbortSignals(input.signal, childSignal),
+        depth: 1,
+      });
+      this.children.finish(child.id.value, finished.status === "failed" ? "failed" : "done", {
+        tokensUsed: finished.budget.tokensUsed,
+        usdUsed: finished.budget.usdUsed,
+      });
+    } catch (err) {
+      const aborted = input.signal?.aborted || childSignal.aborted;
+      this.children.finish(child.id.value, aborted ? "aborted" : "failed", {
+        tokensUsed: child.budget.tokensUsed,
+        usdUsed: child.budget.usdUsed,
+      });
+      this.driveSolve.unbindChildParent(child.id.value);
+      throw err;
+    }
+    this.driveSolve.unbindChildParent(child.id.value);
+    parent.budget.charge(finished.budget.tokensUsed, finished.budget.usdUsed);
+    await this.runs.save(parent);
+    const live = this.children.list(parent.id.value).find((row) => row.childRunId === child.id.value);
+    const diffs = live?.diffs?.length ? `\ndiffs:\n${live.diffs.join("\n")}` : "";
     const answer = lastAssistant(finished) || "(no reply)";
     const note = await this.memories.save(new MemoryNote({
       key: `delegate/${child.id.value}`,
@@ -1621,7 +1873,7 @@ export class Kernel {
       sourceRunId: child.id.value,
       sourceAgentId: agent.id.value,
     }));
-    return `delegate ${agent.name} status=${finished.status}\nmemory: ${note.key}\n${answer.slice(0, 1200)}`;
+    return `delegate ${agent.name} status=${finished.status} tokens=${finished.budget.tokensUsed} usd=${finished.budget.usdUsed.toFixed(4)} parent_tokens_left=${Math.max(0, parent.budget.tokenLimit - parent.budget.tokensUsed)}\nmemory: ${note.key}${diffs}\n${answer.slice(0, 1200)}`;
   }
 }
 

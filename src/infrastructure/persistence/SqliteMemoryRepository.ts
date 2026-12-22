@@ -55,6 +55,13 @@ export class SqliteMemoryRepository implements MemoryRepository {
     return rows.map(fromRow);
   }
 
+  async listForRun(runId: string): Promise<MemoryNote[]> {
+    const rows = this.db.query<Row, [string]>(
+      "SELECT * FROM memories WHERE source_run_id = ? ORDER BY updated_at DESC",
+    ).all(runId);
+    return rows.map(fromRow);
+  }
+
   async remove(idOrKey: string): Promise<boolean> {
     const existing = await this.get(idOrKey);
     if (!existing) return false;

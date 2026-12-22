@@ -19,6 +19,18 @@ export class SqliteRunRepository implements RunRepository {
     );
   }
 
+  peekSandbox(id: string): { enabled: boolean; egress: string[] } | null {
+    const row = this.db.query<{ snapshot: string }, [string]>(
+      "SELECT snapshot FROM runs WHERE id = ?",
+    ).get(id);
+    if (!row) return null;
+    const snap = JSON.parse(row.snapshot) as { sandboxEnabled?: boolean; sandboxEgress?: string[] };
+    return {
+      enabled: Boolean(snap.sandboxEnabled),
+      egress: [...(snap.sandboxEgress ?? [])],
+    };
+  }
+
   async get(id: string): Promise<Run | null> {
     const row = this.db.query<{ snapshot: string; agent_id: string }, [string]>(
       "SELECT snapshot, agent_id FROM runs WHERE id = ?",

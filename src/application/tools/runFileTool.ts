@@ -28,6 +28,8 @@ export async function runFileTool(ws: WorkspacePort, call: ToolCall, signal?: Ab
       case "glob":
         if (!ws.glob) return "error: glob not supported on this workspace";
         return await ws.glob(str("pattern"), str("path") || ".");
+      case "code_map":
+        return `error: code_map needs worktree root`;
       case "patch":
         if (!ws.patch) return "error: patch not supported on this workspace";
         return await ws.patch(str("patchText"));

@@ -21,7 +21,12 @@ workspace-delta steer, профили sandbox и протокол start vs steer
 | **P1 RiskReviewPass** | Reopen done при secret/destructive/unverified | `riskReviewPass.ts` |
 | **P1 Roles + Mailbox** | Контракты ролей + почта между агентами | `AgentRoleSpec.ts`, `AgentMailbox.ts` |
 | **P1 WorkspaceDeltaSteer** | Опрос mtime → tagged steer | `WorkspaceDeltaSteer.ts` |
-| **P2 Sandbox / Codemode / Steer** | Профили изоляции и жёсткий протокол очередей | `OsSandbox.ts`, `codemode.ts`, `MessageQueue.ts` |
+| **P2 Session sandbox / Codemode / Steer** | Песочница сессии (по умолчанию выкл) и протокол очередей | `OsSandbox.ts`, `codemode.ts`, `MessageQueue.ts` |
+| **P0 Rewind** | Откат worktree + транскрипт + заметки хода | `sessionRewind.ts`, `/rewind` |
+| **P0 Child runs** | Диффы, бюджет, abort, HITL на родительской сессии | `ChildRunRegistry.ts` |
+| **P1 Plan freeze** | Первый `plan_set` фиксирует чеклист; done-gate сверяет evidence | `planFreeze.ts` |
+| **P1 Индекс worktree** | `code_map` по идентификаторам | `worktreeIndex.ts` |
+| **P1 Секретные файлы** | `.env` / ключи закрыты до `/allow-secret` | `secretPath.ts` |
 
 ## Управление
 
@@ -32,7 +37,9 @@ workspace-delta steer, профили sandbox и протокол start vs steer
 | Steer на паузе | Ответ на elicitation |
 | `BARNEY_APPROVAL_MODE` | Режим лестницы |
 | `BARNEY_AUTO_APPROVE_TOOLS=1` | Без интерактива (CI) |
-| `BARNEY_SANDBOX_PROFILE` / `BARNEY_CODEMODE_PROFILE` | Профили исполнения |
+| Shift+S / `/sandbox` | Песочница сессии (по умолчанию выкл) |
+| `/sandbox-allow <host>` | Allowlist исходящих хостов этой сессии |
+| `BARNEY_CODEMODE_PROFILE` | Профиль codemode |
 
 ## Связано
 

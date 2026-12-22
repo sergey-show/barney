@@ -12,13 +12,14 @@ Turn / invent law    provider.json + verify.sh
 No agent JS load     quarantine → exam → activate
 ```
 
-Prefer **skill/plugin** first. Use SPI when you need a repeatable **port implementation** (pilot: `verify`). Prefer SPI over inventing MCP when a local shell check is enough.
+Prefer **skill/plugin** first. Use SPI when you need a repeatable **port implementation** (ports: `verify`, `diagnose`). Prefer SPI over inventing MCP when a local shell check is enough.
 
 ## Ports (kernel-owned)
 
 | Port | Purpose | Invoke (v1) |
 |---|---|---|
 | `verify` | Soft worktree check after Review / via tools | `shell` script under OS sandbox |
+| `diagnose` | Typecheck / project diagnostics after Review / via `diagnose` | `shell` script under OS sandbox; builtin tsc when the `diagnose` tool asks |
 
 New ports require a **human release** in the kernel. Agents cannot invent port ids.
 

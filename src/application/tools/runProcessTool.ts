@@ -1,12 +1,12 @@
 import { denyShell } from "../../domain/guard/ShellPolicy.ts";
 import type { ProcessPort } from "../ports.ts";
 import type { ToolCall } from "../../domain/tools/FileTools.ts";
-import { sandboxProfileFromEnv, wrapSandboxed } from "../../infrastructure/sandbox/OsSandbox.ts";
+import { sessionSandboxSpec, wrapSandboxed } from "../../infrastructure/sandbox/OsSandbox.ts";
 
 export async function runProcessTool(
   processes: ProcessPort,
   call: ToolCall,
-  ctx: { runId: string; cwd: string },
+  ctx: { runId: string; cwd: string; sandbox?: { enabled: boolean; egress: string[] } },
 ): Promise<string> {
   const args = call.arguments ?? {};
   const str = (key: string) => String(args[key] ?? "").trim();
@@ -22,7 +22,7 @@ export async function runProcessTool(
           cwd: ctx.cwd,
           command: invocation.command,
           args: invocation.args,
-          profile: sandboxProfileFromEnv(),
+          ...sessionSandboxSpec(ctx.sandbox ?? { enabled: false }),
         });
         const started = await processes.spawn({
           runId: ctx.runId,

@@ -6,7 +6,7 @@
 export const SPI_API_VERSION = 1;
 
 /** Stable port ids the kernel understands. New ports = human release. */
-export const SPI_PORTS = ["verify"] as const;
+export const SPI_PORTS = ["verify", "diagnose"] as const;
 export type SpiPortId = (typeof SPI_PORTS)[number];
 
 export type ProviderStatus = "quarantine" | "verified" | "frozen" | "deprecated" | "archived";

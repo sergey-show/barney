@@ -12,6 +12,7 @@ import type { DriveSolve } from "../usecases/DriveSolve.ts";
 import type { StartRun } from "../usecases/StartRun.ts";
 import { BusyError, SessionLock } from "./SessionLock.ts";
 import { SessionTreeStore } from "./SessionTreeStore.ts";
+import { readRewindSnapshot, restoreWorktreeFiles } from "../context/sessionRewind.ts";
 
 export { BusyError };
 
@@ -174,6 +175,37 @@ export class SessionService {
     const run = await this.runs.get(runId);
     if (!run) throw new Error(`run not found: ${runId}`);
     return this.trees.list(runId, run.sessionPath, run.transcript);
+  }
+
+  async rewind(runId: string): Promise<Run> {
+    await this.ensureBooted();
+    if (this.lock.isRunning(runId)) throw new BusyError(runId);
+    const run = await this.runs.get(runId);
+    if (!run) throw new Error(`run not found: ${runId}`);
+    const snap = readRewindSnapshot(run.worktreePath, run.id.value);
+    if (!snap) throw new Error("no rewind snapshot for this session");
+    restoreWorktreeFiles(run.worktreePath, snap.files);
+    const keep = new Set(snap.memory.map((note) => note.key));
+    const current = this.memories.listForRun
+      ? await this.memories.listForRun(run.id.value)
+      : (await this.memories.recent(400)).filter((note) => note.sourceRunId === run.id.value);
+    for (const note of current) {
+      if (!keep.has(note.key)) await this.memories.remove(note.key);
+    }
+    for (const note of snap.memory) {
+      await this.memories.save(new MemoryNote({
+        key: note.key,
+        title: note.title,
+        body: note.body,
+        tags: note.tags,
+        sourceRunId: note.sourceRunId,
+        sourceAgentId: note.sourceAgentId,
+      }));
+    }
+    this.events.publish(run.truncateTo(snap.transcriptLen));
+    run.append("system", `rewound: files=${Object.keys(snap.files).length} transcript=${snap.transcriptLen}`);
+    await this.runs.save(run);
+    return run;
   }
 
   async compact(runId: string): Promise<Run> {

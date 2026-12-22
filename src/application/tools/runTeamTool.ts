@@ -1,6 +1,7 @@
 import { MemoryNote } from "../../domain/memory/MemoryNote.ts";
 import type { MemoryRepository, TeamPort } from "../ports.ts";
 import type { ToolCall } from "../../domain/tools/FileTools.ts";
+import { freezePlanTags, planIsFrozen } from "../autonomy/planFreeze.ts";
 
 export async function runTeamTool(
   team: TeamPort,
@@ -19,15 +20,19 @@ export async function runTeamTool(
           .filter((line) => line.length > 3);
         if (!tasks.length) return "error: plan needs at least one task";
         const key = `plan/${ctx.runId}`;
+        const existing = await memory.get(key);
+        if (existing && planIsFrozen(existing.tags)) {
+          return "error: plan is frozen. Operator must /thaw-plan before rewriting the checklist.";
+        }
         await memory.save(new MemoryNote({
           key,
           title: `Plan for session ${ctx.runId}`,
           body: tasks.join("\n"),
-          tags: ["plan"],
+          tags: freezePlanTags(["plan"]),
           sourceRunId: ctx.runId,
           sourceAgentId: ctx.agentId,
         }));
-        return `plan saved (${tasks.length} tasks)\n${tasks.join("\n")}\nDelegate with agent_spawn / agent_delegate. Write results to memory.`;
+        return `plan frozen (${tasks.length} tasks)\n${tasks.join("\n")}\nDelegate with agent_spawn / agent_delegate. Write results to memory. Done requires evidence for each checklist item.`;
       }
       case "agent_list": {
         const listed = await team.list();

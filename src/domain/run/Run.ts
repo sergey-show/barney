@@ -44,6 +44,8 @@ export type RunSnapshot = {
   transcript: TranscriptItem[];
   tokensUsed: number;
   usdUsed: number;
+  sandboxEnabled?: boolean;
+  sandboxEgress?: string[];
 };
 
 export class Run {
@@ -68,6 +70,8 @@ export class Run {
   sameFailureCount = 0;
   transcript: TranscriptItem[] = [];
   pendingReview = false;
+  sandboxEnabled = false;
+  sandboxEgress: string[] = [];
 
   private constructor(props: {
     id: RunId;
@@ -222,6 +226,18 @@ export class Run {
     return events;
   }
 
+  /** Restore transcript length after a session rewind. */
+  truncateTo(length: number): DomainEvent[] {
+    if (this.status === "done" || this.status === "parked" || this.status === "failed") {
+      throw new DomainError("run_closed", `run is ${this.status}`);
+    }
+    const next = Math.max(0, Math.min(this.transcript.length, Math.floor(length)));
+    this.transcript = this.transcript.slice(0, next);
+    this.status = "ready";
+    this.pendingReview = false;
+    return [event("run.rewound", { runId: this.id.value, transcriptLen: next })];
+  }
+
   /** Drop this item and everything after (edit/resubmit from a user turn). */
   truncateFrom(itemId: string): DomainEvent[] {
     if (this.status === "done" || this.status === "parked" || this.status === "failed") {
@@ -290,6 +306,8 @@ export class Run {
       transcript: this.transcript.map((t) => ({ ...t })),
       tokensUsed: this.budget.tokensUsed,
       usdUsed: this.budget.usdUsed,
+      sandboxEnabled: this.sandboxEnabled,
+      sandboxEgress: [...this.sandboxEgress],
     };
   }
 
@@ -317,6 +335,8 @@ export class Run {
     run.transcript = snap.transcript;
     run.budget.tokensUsed = snap.tokensUsed;
     run.budget.usdUsed = snap.usdUsed;
+    run.sandboxEnabled = Boolean(snap.sandboxEnabled);
+    run.sandboxEgress = [...(snap.sandboxEgress ?? [])];
     run.pendingReview = snap.status === "reviewing";
     return run;
   }

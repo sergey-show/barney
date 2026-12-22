@@ -41,6 +41,14 @@ export function App() {
   const [runs, setRuns] = useState<Run[]>([]);
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [procs, setProcs] = useState<Array<{ id: string; command: string; status: string }>>([]);
+  const [childRuns, setChildRuns] = useState<Array<{
+    childRunId: string;
+    agent: string;
+    status: string;
+    tokensUsed: number;
+    usdUsed: number;
+    diffs: string[];
+  }>>([]);
   const [providerState, setProviderState] = useState<ProviderState>({ providers: [], bindings: [] });
   const [plugins, setPlugins] = useState<Plugin[]>([]);
   const [pane, setPane] = useState<Pane>({ kind: "chat" });
@@ -62,6 +70,7 @@ export function App() {
   const [memoryFocusKey, setMemoryFocusKey] = useState<string>();
   const [replaceFromId, setReplaceFromId] = useState<string>();
   const [stopArmed, setStopArmed] = useState(false);
+  const [sandboxHost, setSandboxHost] = useState("");
   const { locale, t, setLocale } = useLocale();
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const streamRef = useRef<HTMLDivElement>(null);
@@ -98,7 +107,41 @@ export function App() {
   );
   const hasModel = Boolean(lanes.large);
   const runBusy = busy || Boolean(run?.running) || ["acting", "reviewing", "researching"].includes(run?.status ?? "");
+  useEffect(() => {
+    if (!runId || !runBusy) return;
+    const timer = setInterval(() => {
+      void api<{ children: typeof childRuns }>(`/api/sessions/${runId}/children`)
+        .then((kids) => setChildRuns(kids.children ?? []))
+        .catch(() => undefined);
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [runId, runBusy]);
   const runBlocked = ["done", "parked", "failed"].includes(run?.status ?? "");
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key !== "S" && event.key !== "s") return;
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "TEXTAREA" || tag === "INPUT" || target?.isContentEditable) return;
+      const id = runIdRef.current;
+      if (!id || runBlocked) return;
+      event.preventDefault();
+      const enabled = !runs.find((item) => item.id === id)?.sandboxEnabled;
+      void api<{ session: Run | null }>(`/api/sessions/${id}/sandbox`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      }).then((result) => {
+        if (result.session) {
+          setRuns((prev) => prev.map((item) => (item.id === result.session!.id ? result.session! : item)));
+        }
+        return refresh(id);
+      }).catch((err) => setAlert(classifyClientError(err)));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [runBlocked, runs]);
   /** Send allowed while busy — server replace-mode cancels the in-flight step. */
   const canCompose = hasModel && !runBlocked;
   const lastUser = useMemo(
@@ -446,6 +489,61 @@ export function App() {
     }
   }
 
+  async function rewindSession() {
+    if (!runId || runBusy) return;
+    setBusy(true);
+    try {
+      const updated = await api<Run>(`/api/sessions/${runId}/rewind`, { method: "POST" });
+      setRuns((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      await refresh(runId);
+    } catch (err) {
+      setAlert(classifyClientError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function abortChildRun(childRunId: string) {
+    if (!runId) return;
+    await api(`/api/sessions/${runId}/children/${childRunId}/abort`, { method: "POST" }).catch(() => undefined);
+    await refresh(runId);
+  }
+
+  async function toggleSandbox() {
+    if (!runId || runBlocked) return;
+    try {
+      const result = await api<{ session: Run | null }>(`/api/sessions/${runId}/sandbox`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: !run?.sandboxEnabled }),
+      });
+      if (result.session) {
+        setRuns((prev) => prev.map((item) => (item.id === result.session!.id ? result.session! : item)));
+      }
+      await refresh(runId);
+    } catch (err) {
+      setAlert(classifyClientError(err));
+    }
+  }
+
+  async function allowSandboxHost() {
+    if (!runId || !sandboxHost.trim()) return;
+    try {
+      const result = await api<{ session: Run | null }>(`/api/sessions/${runId}/sandbox`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ egressAdd: sandboxHost.trim() }),
+      });
+      setSandboxHost("");
+      if (result.session) {
+        setRuns((prev) => prev.map((item) => (item.id === result.session!.id ? result.session! : item)));
+      }
+      await refresh(runId);
+    } catch (err) {
+      setAlert(classifyClientError(err));
+    }
+  }
+
   async function allowOutside(prefix: string) {
     if (!runId || !prefix.trim() || allowing) return;
     setAllowing(true);
@@ -608,7 +706,23 @@ export function App() {
             </div>
           </header>
           {chatTab === "files" ? (
-            <FilesPage sessionId={runId} initialPath={filePath} />
+            <>
+              {childRuns.length ? (
+                <div className="muted procs">
+                  {t.children}
+                  {childRuns.map((row) => (
+                    <div key={row.childRunId}>
+                      {row.status} {row.agent} · {row.tokensUsed} tok · ${row.usdUsed.toFixed(4)}
+                      {row.diffs.length ? ` · ${row.diffs.slice(0, 4).join(", ")}` : ""}
+                      {row.status === "running" ? (
+                        <button type="button" className="composer-chip" onClick={() => void abortChildRun(row.childRunId)}>■</button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              <FilesPage sessionId={runId} initialPath={filePath} />
+            </>
           ) : (
           <>
           {run ? (
@@ -748,6 +862,33 @@ export function App() {
                 </button>
               ) : null}
               <button className="composer-action send" disabled={!draft.trim() || !canCompose} aria-label={t.send} title={runBusy ? t.sendCancels : t.send}>↑</button>
+              {runId && !runBlocked ? (
+                <button type="button" className="composer-chip" disabled={runBusy} onClick={() => void rewindSession()}>{t.rewind}</button>
+              ) : null}
+              {runId && !runBlocked ? (
+                <button
+                  type="button"
+                  className="composer-chip"
+                  title={t.sandboxHint}
+                  onClick={() => void toggleSandbox()}
+                >
+                  {run?.sandboxEnabled ? t.sandboxOn : t.sandboxOff}
+                </button>
+              ) : null}
+              {runId && !runBlocked && run?.sandboxEnabled ? (
+                <>
+                  <input
+                    className="composer-chip"
+                    value={sandboxHost}
+                    onChange={(e) => setSandboxHost(e.target.value)}
+                    placeholder={t.sandboxAllowPlaceholder}
+                    aria-label={t.sandboxAllow}
+                  />
+                  <button type="button" className="composer-chip" disabled={!sandboxHost.trim()} onClick={() => void allowSandboxHost()}>
+                    {t.sandboxAllow}
+                  </button>
+                </>
+              ) : null}
             </div>
           </form>
           </>

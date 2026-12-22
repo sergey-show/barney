@@ -1,6 +1,7 @@
 import type { DiscoverLedger } from "../context/capabilityDiscover.ts";
 import { gateCapabilityWrite } from "../context/capabilityDiscover.ts";
 import type { VerifyPort } from "../spi/CompositeVerifyPort.ts";
+import type { DiagnosePort } from "../spi/CompositeDiagnosePort.ts";
 import { admitNewProvider, canRewriteProvider, parseProviderManifest } from "../spi/providerStability.ts";
 import type { FsProviderStore } from "../../infrastructure/spi/FsProviderStore.ts";
 import type { ToolCall } from "../../domain/tools/FileTools.ts";
@@ -14,6 +15,7 @@ export async function runProviderTool(
     goal: string;
     ledger: DiscoverLedger;
     evidence?: string;
+    diagnose?: DiagnosePort;
   },
 ): Promise<string> {
   const args = call.arguments ?? {};
@@ -82,7 +84,10 @@ export async function runProviderTool(
       case "provider_exam": {
         const name = str("name");
         const transfer = /^(1|true|yes)$/i.test(str("transfer"));
-        const result = await verify.exam(name, {
+        const manifest = store.get(name);
+        const examPort = manifest?.port === "diagnose" ? ctx.diagnose : verify;
+        if (!examPort) return "error: diagnose port is not wired";
+        const result = await examPort.exam(name, {
           worktree: ctx.worktree,
           goal: ctx.goal,
           evidence: ctx.evidence,
@@ -103,6 +108,18 @@ export async function runProviderTool(
         if (!results.length) return "spi_verify: no active (verified|frozen) providers";
         return results
           .map((r) => `spi_verify: ${r.provider} ok=${r.ok ? 1 : 0} status=${r.status} · ${r.detail}`)
+          .join("\n");
+      }
+      case "diagnose": {
+        if (!ctx.diagnose) return "diagnose: port not wired";
+        const results = await ctx.diagnose.diagnose({
+          worktree: ctx.worktree,
+          goal: ctx.goal,
+          evidence: ctx.evidence,
+        }, { builtin: true });
+        if (!results.length) return "spi_diagnose: no results";
+        return results
+          .map((r) => `spi_diagnose: ${r.provider} ok=${r.ok ? 1 : 0} status=${r.status} · ${r.detail}`)
           .join("\n");
       }
       default:

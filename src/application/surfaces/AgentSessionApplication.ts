@@ -24,6 +24,7 @@ export interface AgentSessionApplication {
   prompt(sessionId: string, text: string, opts?: PromptOpts): Promise<RunSnapshot>;
   resume(sessionId: string, mode?: "continue" | "retry"): Promise<RunSnapshot>;
   compact(sessionId: string): Promise<RunSnapshot>;
+  rewind(sessionId: string): Promise<RunSnapshot>;
   fork(sessionId: string, title?: string): Promise<RunSnapshot>;
   switchBranch(sessionId: string, branchId: string): Promise<RunSnapshot>;
   branches(sessionId: string): Promise<Array<{ id: string; title: string; parentId?: string; active: boolean }>>;

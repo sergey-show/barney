@@ -10,9 +10,15 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { escapeDeniedMessage } from "../../domain/guard/outsideAccess.ts";
+import {
+  autoAllowSecrets,
+  commandTouchesSecretPath,
+  isSecretRelPath,
+  secretPathDeniedMessage,
+} from "../../domain/guard/secretPath.ts";
 import { denyShell } from "../../domain/guard/ShellPolicy.ts";
 import type { WorkspacePort } from "../../application/ports.ts";
-import { sandboxProfileFromEnv, wrapSandboxed } from "../sandbox/OsSandbox.ts";
+import { sessionSandboxSpec, wrapSandboxed } from "../sandbox/OsSandbox.ts";
 
 const SHELL_TIMEOUT_MS = 120_000;
 const MAX_SHELL_OUT = 16_000;
@@ -25,6 +31,11 @@ const MAX_WALK = 400;
 /** Optional gate for absolute paths outside the worktree (session grants / eval auto-approve). */
 export type OutsideAccess = {
   isAllowed: (absPath: string) => boolean;
+  /** Operator file browser may read secret files (still masked). Agent tools default deny. */
+  allowSecretFiles?: boolean;
+  secretAllowed?: (relPath: string) => boolean;
+  /** Live session sandbox. Default off (passthrough) until the operator enables it. */
+  sandbox?: () => { enabled: boolean; egress: string[] };
 };
 
 export class NodeWorkspace implements WorkspacePort {
@@ -56,6 +67,7 @@ export class NodeWorkspace implements WorkspacePort {
   }
 
   async read(rel: string): Promise<string> {
+    this.assertSecretReadable(rel);
     const abs = this.resolveSafe(rel);
     const st = statSync(abs);
     if (st.isDirectory()) return `directory: ${rel}`;
@@ -66,6 +78,7 @@ export class NodeWorkspace implements WorkspacePort {
   }
 
   async write(rel: string, content: string): Promise<string> {
+    this.assertSecretReadable(rel);
     const abs = this.resolveSafe(rel);
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, content, "utf8");
@@ -74,6 +87,7 @@ export class NodeWorkspace implements WorkspacePort {
 
   async edit(rel: string, old: string, next: string): Promise<string> {
     if (!old) throw new Error("old text is empty");
+    this.assertSecretReadable(rel);
     const abs = this.resolveSafe(rel);
     const st = statSync(abs);
     if (st.isDirectory()) throw new Error(`directory: ${rel}`);
@@ -90,6 +104,7 @@ export class NodeWorkspace implements WorkspacePort {
   }
 
   async append(rel: string, content: string): Promise<string> {
+    this.assertSecretReadable(rel);
     const abs = this.resolveSafe(rel);
     mkdirSync(dirname(abs), { recursive: true });
     let prefix = "";
@@ -219,12 +234,17 @@ export class NodeWorkspace implements WorkspacePort {
     if (trimmed.length > 4000) throw new Error("command too long");
     const denied = denyShell(trimmed);
     if (denied) throw new Error(`blocked: ${denied}. Use fs_* inside the worktree.`);
+    const secretHit = commandTouchesSecretPath(trimmed);
+    if (secretHit && !this.secretReadable(secretHit)) {
+      throw new Error(secretPathDeniedMessage(secretHit));
+    }
     const invocation = shellInvocation(this.unmask(trimmed));
+    const policy = sessionSandboxSpec(this.outside?.sandbox?.() ?? { enabled: false });
     const launched = wrapSandboxed({
       cwd: this.root,
       command: invocation.command,
       args: invocation.args,
-      profile: sandboxProfileFromEnv(),
+      ...policy,
     });
     const proc = Bun.spawn([launched.command, ...launched.args], {
       cwd: this.root,
@@ -276,6 +296,17 @@ export class NodeWorkspace implements WorkspacePort {
     return abs;
   }
 
+  private secretReadable(rel: string): boolean {
+    if (this.outside?.allowSecretFiles || autoAllowSecrets()) return true;
+    const norm = rel.replaceAll("\\", "/");
+    if (!isSecretRelPath(norm)) return true;
+    return Boolean(this.outside?.secretAllowed?.(norm));
+  }
+
+  private assertSecretReadable(rel: string): void {
+    if (!this.secretReadable(rel)) throw new Error(secretPathDeniedMessage(rel));
+  }
+
   private walk(dir: string, visit: (file: string) => void, n = { count: 0 }): void {
     if (n.count > MAX_WALK) return;
     let entries;
@@ -289,6 +320,8 @@ export class NodeWorkspace implements WorkspacePort {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) this.walk(full, visit, n);
       else {
+        const relPath = relative(this.root, full).split(sep).join("/");
+        if (!this.secretReadable(relPath)) continue;
         n.count += 1;
         visit(full);
       }

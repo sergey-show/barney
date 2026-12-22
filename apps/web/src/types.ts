@@ -17,6 +17,8 @@ export type Run = {
   sessionPath?: string;
   running?: boolean;
   attempts?: number;
+  sandboxEnabled?: boolean;
+  sandboxEgress?: string[];
 };
 export type FileEntry = { name: string; path: string; dir: boolean };
 export type Provider = { id: string; name: string; kind: string; dialect?: string; baseUrl: string; hasKey: boolean; defaultModel: string | null };

@@ -40,6 +40,9 @@ export async function runShellVerify(
     cwd: req.worktree,
     command: "/bin/sh",
     args: [scriptAbs],
+    profile: "workspace_write",
+    net: "deny",
+    failClosed: true,
     env: {
       BARNEY_SPI_PROVIDER: manifest.name,
       BARNEY_SPI_PORT: manifest.port,

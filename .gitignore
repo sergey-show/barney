@@ -16,4 +16,5 @@ jobs
 bio
 tmp
 docs/papers*
+docs/decisions
 .env

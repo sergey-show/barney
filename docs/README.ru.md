@@ -18,9 +18,11 @@
 | [Wake](wake.ru.md) | Отложенные задачи: слежение за процессом, время; без фонового мышления |
 | [Пластичность](plasticity.ru.md) | Кортикальная пластика: реконсолидация, обрезка, сон, дуэль |
 | [Индивидуация](individuation.ru.md) | Свет × Тень: спектр, слепые зоны, детерминированный path |
-| [Constrain](constrain.ru.md) | OS-песочница + опциональный Docker |
-| [Harness](harness.ru.md) | Лестница разрешений, elicitation, world-state, risk review, роли |
+| [Constrain](constrain.ru.md) | OS-песочница сессии (Shift+S) + опциональный Docker |
+| [Harness](harness.ru.md) | Лестница разрешений, rewind, дочерние запуски, freeze плана, секреты, egress |
+| [Mesh](mesh.ru.md) | Barney Mesh (SMP): поиск пиров, election исполнителя, арена, Commons |
 | [SPI](spi.ru.md) | Провайдеры тела на стабильных портах ядра |
+| [Решения](decisions/ADR-001-barney-mesh.md) | ADR (транспорт Mesh / граница Commons) |
 | IDE ACP | [`../extensions/`](../extensions/README.md) |
 
 Для новой способности лучше **плагин или навык**. **MCP** — только когда нужен внешний stdio-сервер.

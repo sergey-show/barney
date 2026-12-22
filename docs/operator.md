@@ -35,6 +35,8 @@
 | Edit / resubmit | `POST …/messages` `{ replaceFromId }` truncates from that item |
 | Tool cards | `run.tool_*` title / argsPreview / preview / durationMs |
 | Summary cursor | `POST …/compact` or `/compact`; auto at critical pressure; `meta.summary` |
+| Session rewind | `POST …/rewind` or `/rewind`; restores files, transcript, this-run notes |
+| Session sandbox | Off by default. Web **Shift+S** or `/sandbox`; allowlist via `/sandbox-allow` |
 | WS subscribe | `{ type:"subscribe", runId }` filters fan-out; patches via `transcript_item` |
 | Context pressure | ~70%/~~90% → tighter `packSession` before hard budget fail |
 | Tool JSON Schema | Optional params → `type: [t,"null"]` for OpenAI-compat |

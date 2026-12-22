@@ -275,6 +275,15 @@ function mountSessionRoutes(
     }
   });
 
+  app.post(`${prefix}/:id/rewind`, async (c) => {
+    try {
+      const run = await sessions.rewind(c.req.param("id"));
+      return c.json(sessionView(sessions, run));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
   app.post(`${prefix}/:id/compact`, async (c) => {
     try {
       const run = await sessions.compact(c.req.param("id"));
@@ -355,6 +364,55 @@ function mountSessionRoutes(
 
   app.get(`${prefix}/:id/permissions`, async (c) => {
     return c.json({ grants: kernel.listOutsideGrants(c.req.param("id")) });
+  });
+
+  app.post(`${prefix}/:id/secrets`, async (c) => {
+    try {
+      const body = await c.req.json<{ path?: string }>();
+      const path = String(body.path ?? "").trim();
+      if (!path) return c.json({ error: "path required" }, 400);
+      const granted = await kernel.grantSecret(c.req.param("id"), path);
+      return c.json({ granted });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.get(`${prefix}/:id/children`, async (c) => {
+    return c.json({ children: kernel.listChildren(c.req.param("id")) });
+  });
+
+  app.post(`${prefix}/:id/children/:childId/abort`, async (c) => {
+    return c.json(kernel.abortChild(c.req.param("childId")));
+  });
+
+  app.post(`${prefix}/:id/sandbox`, async (c) => {
+    try {
+      const body = await c.req.json<{ enabled?: boolean; egressAdd?: string }>().catch(() => ({
+        enabled: undefined,
+        egressAdd: undefined,
+      }));
+      const state = await kernel.setSandbox(c.req.param("id"), {
+        enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+        egressAdd: typeof body.egressAdd === "string" ? body.egressAdd : undefined,
+      });
+      const run = await sessions.get(c.req.param("id"));
+      return c.json({ ...state, session: run ? sessionView(sessions, run) : null });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.get(`${prefix}/:id/sandbox`, async (c) => {
+    return c.json(kernel.sandboxFor(c.req.param("id")));
+  });
+
+  app.post(`${prefix}/:id/thaw-plan`, async (c) => {
+    try {
+      return c.json({ result: await kernel.thawPlan(c.req.param("id")) });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
   });
 
   app.get(`${prefix}/:id/files`, async (c) => {

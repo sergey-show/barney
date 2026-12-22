@@ -74,6 +74,7 @@ export const CODEMODE_ALLOWED_DEFAULT = new Set([
   "fs_search",
   "grep",
   "glob",
+  "code_map",
   "ls",
   "memory_read",
   "memory_search",

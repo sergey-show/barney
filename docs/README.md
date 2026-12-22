@@ -18,10 +18,12 @@ The kernel in `src/` does not change for a task. New capability lives in `~/.bar
 | [Wake](wake.md) | Deferred work: process watch, wall clock; no background reasoning |
 | [Plasticity](plasticity.md) | Cortical plasticity: reconsolidation, prune, sleep, duel |
 | [Individuation](individuation.md) | Light × Shadow appraisal: spectrum, blinds, deterministic path |
-| [Constrain](constrain.md) | OS sandbox defaults + optional Docker profile |
-| [Harness](harness.md) | Approval ladder, elicitation, world-state, risk review, roles/mailbox |
+| [Constrain](constrain.md) | Session OS sandbox (Shift+S) + optional Docker profile |
+| [Harness](harness.md) | Approval ladder, rewind, child runs, plan freeze, secret deny, sandbox egress |
+| [Mesh](mesh.md) | Barney Mesh (SMP): discover peers, elect executor, arena, Commons |
 | [SPI](spi.md) | Body providers on stable kernel ports (quarantine→exam) |
 | [Oracle](oracle.md) | Soft-domain PE/ZPD grounding without LLM-as-judge |
+| [Decisions](decisions/ADR-001-barney-mesh.md) | ADRs (Mesh transport / Commons boundary) |
 
 Prefer a **plugin or skill** for a new ability. Use **SPI** for port implementations. Use **MCP** only when the work needs an external stdio server.
 

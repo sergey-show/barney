@@ -120,6 +120,7 @@ function memoryRepo(items: MemoryNote[]): MemoryRepository {
     search: async () => items,
     recent: async () => items,
     remove: async () => false,
+    listForRun: async () => items,
   };
 }
 

@@ -4,6 +4,7 @@ import {
   gateAllowlistPaths,
   gateSanitizeVerify,
   gateRegexTestVerify,
+  gatePlanChecklist,
 } from "./doneGate.ts";
 
 const WORKTREE = "/tmp/work";
@@ -126,6 +127,20 @@ test("doneGate: allowlist blocks done even on pass review", () => {
   });
   expect(v.allow).toBe(false);
   if (!v.allow) expect(v.gate).toBe("allowlist");
+});
+
+test("gatePlanChecklist: block when a frozen task has no evidence", () => {
+  const v = gatePlanChecklist("1. Write out/report.md\n2. Run bun test", "fs_write out/report.md\nWrote out/report.md");
+  expect(v.allow).toBe(false);
+  if (!v.allow) expect(v.gate).toBe("plan");
+});
+
+test("gatePlanChecklist: allow when each task leaves a token in evidence", () => {
+  const v = gatePlanChecklist(
+    "1. Write out/report.md\n2. Run bun test",
+    "fs_write out/report.md\nWrote out/report.md\nshell bun test\nCheck passed",
+  );
+  expect(v.allow).toBe(true);
 });
 
 test("doneGate: sanitize gate blocks done on pass review without probe", () => {

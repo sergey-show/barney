@@ -36,6 +36,7 @@ export interface MemoryRepository {
   search(query: string, limit?: number): Promise<import("../domain/memory/MemoryNote.ts").MemoryNote[]>;
   recent(limit?: number): Promise<import("../domain/memory/MemoryNote.ts").MemoryNote[]>;
   remove(idOrKey: string): Promise<boolean>;
+  listForRun?(runId: string): Promise<import("../domain/memory/MemoryNote.ts").MemoryNote[]>;
 }
 
 export interface ExperienceGraph {

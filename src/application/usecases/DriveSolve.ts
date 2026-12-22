@@ -1,3 +1,4 @@
+import type { MeshSolveView } from "../mesh/types.ts";
 import { buildActSystem, turnLawFromConstitution, workspaceLines } from "../context/actPrompt.ts";
 import { cycleStrategy, familyKey, familySaturated, frustrationScore, stopAfterFail, wantingWithoutLiking, type HaltReason } from "../context/controlLoop.ts";
 import {
@@ -185,6 +186,14 @@ import { runSelfTool } from "../tools/runSelfTool.ts";
 import { runSkillTool } from "../tools/runSkillTool.ts";
 import { runTeamTool } from "../tools/runTeamTool.ts";
 import type { VerifyPort } from "../spi/CompositeVerifyPort.ts";
+import type { DiagnosePort } from "../spi/CompositeDiagnosePort.ts";
+import { formatCodeMap, formatIndexHint, queryWorktreeIndex } from "../context/worktreeIndex.ts";
+import {
+  captureWorktreeFiles,
+  writeRewindSnapshot,
+  type RewindMemoryNote,
+} from "../context/sessionRewind.ts";
+import { planIsFrozen } from "../autonomy/planFreeze.ts";
 import { providerEligibleForRun } from "../spi/providerStability.ts";
 import type { FsProviderStore } from "../../infrastructure/spi/FsProviderStore.ts";
 import { RunLearningService } from "../services/RunLearningService.ts";
@@ -331,6 +340,20 @@ export class DriveSolve {
   private readonly worldStates = new Map<string, WorldState>();
   private readonly workspaceWatchers = new Map<string, WorkspaceDeltaSteer>();
   private readonly agentRoles = new Map<string, string>();
+  /** Child run id → parent session id (HITL elicitation surfaces on the parent). */
+  private readonly childParents = new Map<string, string>();
+
+  bindChildParent(childRunId: string, parentRunId: string): void {
+    this.childParents.set(childRunId, parentRunId);
+  }
+
+  unbindChildParent(childRunId: string): void {
+    this.childParents.delete(childRunId);
+  }
+
+  private hitlSessionId(runId: string): string {
+    return this.childParents.get(runId) ?? runId;
+  }
 
   constructor(
     private readonly agents: AgentRepository,
@@ -354,6 +377,13 @@ export class DriveSolve {
     private readonly oracle: OraclePort = new TextAnalyticsOracle(),
     private readonly spiAffectsOutcome = false,
     private readonly toolRegistry: ToolRegistry = createDefaultToolRegistry(),
+    private readonly mesh?: {
+      prepare: (goal: string, agentId: string, taskClass: string) => Promise<MeshSolveView>;
+      ingestOffers: (questId: string, agentId: string, taskClass: string) => Promise<string>;
+      publishAdmitted?: (kind: "failure_rule" | "skill_meta", title: string, body: string) => void;
+    },
+    private readonly diagnosePort?: DiagnosePort,
+    private readonly sessionSandbox?: (runId: string) => { enabled: boolean; egress: string[] },
   ) {
     this.learning = new RunLearningService(agents, memory, graph, skills, home, events);
     this.recall = new TurnRecallService(episodes, memory, graph);
@@ -583,6 +613,31 @@ export class DriveSolve {
     return { bytes: consolidated.bytes, kept: consolidated.kept };
   }
 
+  private async captureTurnRewind(run: Run): Promise<void> {
+    try {
+      const notes = this.memory.listForRun
+        ? await this.memory.listForRun(run.id.value)
+        : (await this.memory.recent(400)).filter((note) => note.sourceRunId === run.id.value);
+      const memory: RewindMemoryNote[] = notes.map((note) => ({
+        key: note.key,
+        title: note.title,
+        body: note.body,
+        tags: note.tags,
+        sourceRunId: note.sourceRunId,
+        sourceAgentId: note.sourceAgentId,
+      }));
+      writeRewindSnapshot(run.worktreePath, {
+        runId: run.id.value,
+        capturedAt: new Date().toISOString(),
+        transcriptLen: run.transcript.length,
+        files: captureWorktreeFiles(run.worktreePath),
+        memory,
+      });
+    } catch {
+      /* snapshot is best-effort; rewind reports missing snapshot */
+    }
+  }
+
   /** Optional Body LSP (BARNEY_LSP=1) — diagnostics enter review evidence, not Core. */
   private async maybeAppendLspEvidence(run: Run): Promise<void> {
     if (!lspEnabled()) return;
@@ -601,6 +656,28 @@ export class DriveSolve {
     }
   }
 
+  private async maybeAppendDiagnoseEvidence(run: Run): Promise<void> {
+    if (!this.diagnosePort) return;
+    try {
+      const rows = await this.diagnosePort.diagnose({
+        worktree: run.worktreePath,
+        goal: run.goal,
+      }, { builtin: false });
+      for (const row of rows) {
+        run.append(
+          "system",
+          `spi_diagnose: ${row.provider} ok=${row.ok ? 1 : 0} status=${row.status} · ${clipText(row.detail, 160)}`,
+        );
+      }
+      if (rows.length) await this.runs.save(run);
+    } catch (err) {
+      run.append(
+        "system",
+        `spi_diagnose: error ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   async execute(input: { runId: string; message: string; signal?: AbortSignal; depth?: number; forceFull?: boolean }): Promise<Run> {
     const run = await this.runs.get(input.runId);
     if (!run) throw new Error(`run not found: ${input.runId}`);
@@ -612,9 +689,32 @@ export class DriveSolve {
       if (input.signal?.aborted) throw new DomainError("aborted", "step interrupted");
     };
 
+    if (depth === 0) {
+      await this.captureTurnRewind(run);
+    }
+
     run.append("user", input.message);
     if (isDesignGoal(run.goal) && depth === 0) {
       return this.sealDesign(run, agent, input.message);
+    }
+    if (depth === 0 && this.mesh) {
+      const view = await this.mesh.prepare(run.goal, agent.id.value, agent.taskClass);
+      if (view.enabled) {
+        run.append("system", `mesh_role: ${view.role}${view.questId ? ` · quest=${view.questId}` : ""}`);
+        if (view.role === "advisor") {
+          const text = `Mesh advisor on quest ${view.questId}: executor ${view.executorMeshId ?? "?"} holds the act. Hints go to the arena; this node does not execute.`;
+          run.append("assistant", text);
+          this.events.publish(run.park("mesh advisor"));
+          await this.runs.save(run);
+          return run;
+        }
+        if (view.role === "executor" && view.questId) {
+          const graftLine = await this.mesh.ingestOffers(view.questId, agent.id.value, agent.taskClass);
+          if (graftLine) run.append("system", graftLine);
+        }
+        if (view.digest) run.append("system", view.digest);
+        if (view.commons) run.append("system", view.commons);
+      }
     }
     if (depth === 0) {
       const mail = formatMailForPrompt(this.mailbox.drain(run.agentId));
@@ -749,12 +849,17 @@ export class DriveSolve {
         markers: failMarkers,
       })),
     ].filter(Boolean).join("\n");
-    await this.remember(run, agent.id.value, {
-      key: planKey,
-      title: `Plan for session ${run.id.value}`,
-      body: planText,
-      tags: ["plan", run.taskClass],
-    });
+    const frozenPlan = await this.memory.get(planKey);
+    if (!(frozenPlan && planIsFrozen(frozenPlan.tags))) {
+      await this.remember(run, agent.id.value, {
+        key: planKey,
+        title: `Plan for session ${run.id.value}`,
+        body: planText,
+        tags: ["plan", run.taskClass],
+      });
+    }
+    const indexHint = formatIndexHint(queryWorktreeIndex(run.worktreePath, `${run.goal}\n${input.message}`, 6));
+    if (indexHint) run.append("system", indexHint);
     const ablation = currentKernelAblation();
     const shadowWarnings = ablation.recallExperience
       ? await this.recallShadowWarnings(
@@ -1019,6 +1124,7 @@ export class DriveSolve {
     throwIfAborted();
     this.commitAct(run, act);
     await this.maybeAppendLspEvidence(run);
+    await this.maybeAppendDiagnoseEvidence(run);
 
     const reviewPrompt: ChatMessage[] = [
       { role: "system", content: REVIEWER_SYSTEM },
@@ -1186,6 +1292,7 @@ export class DriveSolve {
         // outside worktree without a grant is already blocked there; done-gate
         // focuses on sanitize/regex verify discipline that permission cannot catch.)
         if (review.verdict === "pass") {
+          const planNote = await this.memory.get(`plan/${run.id.value}`);
           const gate = doneGate({
             goal: run.goal,
             evidence: artifactEvidence(run),
@@ -1193,6 +1300,7 @@ export class DriveSolve {
             worktreePath: run.worktreePath,
             outsideGrants: new Set(), // allowlist gate is a no-op here; see comment above
             failClass: failureClass({ kind: review.failureKind, aborted: false }),
+            planBody: planNote && planIsFrozen(planNote.tags) ? planNote.body : "",
           });
           if (!gate.allow) {
             run.append("system", `done_gate: ${gate.gate} · ${gate.reason}`);
@@ -1615,6 +1723,13 @@ export class DriveSolve {
       }
     }
     const mayPin = ablation.learnBody && writeDecision.kind !== "episode_only" && soft.admit;
+    if (mayPin && this.mesh && (writeDecision.kind === "failure_rule" || writeDecision.kind === "skill_candidate")) {
+      this.mesh.publishAdmitted?.(
+        writeDecision.kind === "failure_rule" ? "failure_rule" : "skill_meta",
+        learned.key,
+        learned.body,
+      );
+    }
     const nextStats = recordStrategyOutcome(
       classStats,
       lastStrategy,
@@ -2662,16 +2777,17 @@ export class DriveSolve {
       toolName: call.name,
       args: call.arguments,
       trustedPrefixes,
-      sessionAllows: this.sessionAllows.get(run.id.value),
-      sessionDenies: this.sessionDenies.get(run.id.value),
+      sessionAllows: this.sessionAllows.get(this.hitlSessionId(run.id.value)) ?? this.sessionAllows.get(run.id.value),
+      sessionDenies: this.sessionDenies.get(this.hitlSessionId(run.id.value)) ?? this.sessionDenies.get(run.id.value),
     });
     if (approval.decision === "deny") {
       return `BLOCKED by approval: ${approval.reason} (${approval.signature})`;
     }
-    if (approval.decision === "ask" && depth === 0) {
+    const hitlId = this.hitlSessionId(run.id.value);
+    if (approval.decision === "ask" && (depth === 0 || this.childParents.has(run.id.value))) {
       if (/^(1|true|yes)$/i.test(String(process.env.BARNEY_AUTO_APPROVE_TOOLS ?? ""))) {
         await this.approveTool({
-          runId: run.id.value,
+          runId: hitlId,
           signature: approval.signature,
           command: cmd || undefined,
           amend: false,
@@ -2680,7 +2796,7 @@ export class DriveSolve {
       } else {
         this.pollWorkspaceDelta(run.id.value, run.worktreePath);
         const elic = this.elicitation.register({
-          sessionId: run.id.value,
+          sessionId: hitlId,
           prompt: `Approve ${approval.signature}? Reply allow/deny. Risk=${approval.risk}.`,
           kind: "approval",
           meta: {
@@ -2690,7 +2806,7 @@ export class DriveSolve {
           },
         });
         this.events.publish([event("run.approval_needed", {
-          runId: run.id.value,
+          runId: hitlId,
           id: elic.id,
           signature: approval.signature,
           risk: approval.risk,
@@ -2707,7 +2823,7 @@ export class DriveSolve {
         }
         const answer = (waited.record.answer ?? "").toLowerCase();
         if (/\bdeny|reject|no\b/.test(answer)) {
-          this.denyTool(run.id.value, approval.signature);
+          this.denyTool(hitlId, approval.signature);
           return `BLOCKED by approval: operator denied (${approval.signature})`;
         }
         if (!/\ballow|yes|ok|approve\b/.test(answer) && !answer.includes(approval.signature.toLowerCase())) {
@@ -2716,7 +2832,7 @@ export class DriveSolve {
           }
         }
         await this.approveTool({
-          runId: run.id.value,
+          runId: hitlId,
           signature: approval.signature,
           command: cmd || undefined,
           amend: /\bamend|remember|always\b/.test(answer),
@@ -2791,12 +2907,18 @@ export class DriveSolve {
       : { blocked: false as const };
     if (inventGate.blocked) return inventGate.reason ?? "BLOCKED by Self: capability invent.";
 
-    if (call.name.startsWith("provider_")) {
+    if (call.name === "code_map") {
+      const query = String(call.arguments?.query ?? "").trim();
+      if (!query) return "error: query required";
+      return formatCodeMap(queryWorktreeIndex(run.worktreePath, query, 12));
+    }
+    if (call.name.startsWith("provider_") || call.name === "diagnose") {
       const out = await runProviderTool(this.providers, this.verifyPort, call, {
         worktree: run.worktreePath,
         goal: run.goal,
         ledger: discoverLedgerFromTranscript(run.transcript),
         evidence: reviewEvidence(run, run.goal),
+        diagnose: this.diagnosePort,
       });
       if (call.name === "provider_write" || call.name === "provider_exam") {
         const name = String(call.arguments?.name ?? "").trim();
@@ -2836,7 +2958,14 @@ export class DriveSolve {
       return runTeamTool(this.team, this.memory, call, { runId: run.id.value, agentId: run.agentId, signal });
     }
     if (call.name.startsWith("process_")) {
-      return runProcessTool(this.processes, call, { runId: run.id.value, cwd: run.worktreePath });
+      return runProcessTool(this.processes, call, {
+        runId: run.id.value,
+        cwd: run.worktreePath,
+        sandbox: this.sessionSandbox?.(run.id.value) ?? {
+          enabled: run.sandboxEnabled,
+          egress: [...run.sandboxEgress],
+        },
+      });
     }
     if (call.name.startsWith("wake_")) {
       return runWakeTool(this.memory, this.processes, call, { runId: run.id.value, agentId: run.agentId });
@@ -3715,7 +3844,7 @@ function artifactEvidence(run: { transcript: Array<{ kind: string; text: string 
   return run.transcript
     .filter((item) =>
       item.kind === "console"
-      || (item.kind === "system" && /^lsp_diagnostics:/i.test(item.text)),
+      || (item.kind === "system" && /^(?:lsp_diagnostics:|spi_diagnose:)/i.test(item.text)),
     )
     .map((item) => item.text)
     .join("\n");
@@ -3824,6 +3953,7 @@ const PARALLEL_SAFE_TOOLS = new Set([
   "fs_search",
   "grep",
   "glob",
+  "code_map",
   "ls",
   "memory_read",
   "memory_search",
